@@ -476,7 +476,7 @@ void run_one_case(const CaseSpec& c, aclrtStream stream, aclrtEvent ev_start, ac
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::cerr << "Usage: npu_runner <manifest.tsv> [device_id=0] [warmup=20] [iters=100] [rounds=3] [mode=event|msprof] [cases_csv] [gap_us=0] [l2_flush_mb=0]\n";
+        std::cerr << "Usage: npu_runner <manifest.tsv> [device_id=0] [warmup=20] [iters=100] [rounds=3] [mode=event|msprof] [cases_csv] [gap_us=0] [l2_flush_mb=0] [boost_ms=160]\n";
         return 1;
     }
     std::string manifest_path = argv[1];
@@ -487,6 +487,7 @@ int main(int argc, char** argv) {
     bool msprof_mode = (argc > 6 && std::string(argv[6]) == "msprof");
     int gap_us = argc > 8 ? std::stoi(argv[8]) : 0;
     int l2_flush_mb = argc > 9 ? std::stoi(argv[9]) : 0;
+    int boost_ms = argc > 10 ? std::stoi(argv[10]) : 160;
 
     bool acl_inited = false;
     bool dev_set = false;
@@ -507,11 +508,11 @@ int main(int argc, char** argv) {
         // One-time DVFS clock wakeup before Case 0: Ascend 910B4 idles at 800 MHz and takes
         // ~120ms of AICore activity to boost to rated 1650 MHz. Boost once so Case 0 is never
         // distorted by 800 MHz DVFS ramp-up (excluded from ConfusionTransposeD op_summary rows).
-        if (msprof_mode) {
+        if (msprof_mode && boost_ms > 0) {
             L2Flusher dvfs_booster(48);
             auto t_boost0 = std::chrono::steady_clock::now();
             while (std::chrono::duration<double, std::milli>(
-                       std::chrono::steady_clock::now() - t_boost0).count() < 160.0) {
+                       std::chrono::steady_clock::now() - t_boost0).count() < static_cast<double>(boost_ms)) {
                 dvfs_booster.flush(stream);
             }
         }

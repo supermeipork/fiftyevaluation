@@ -102,6 +102,16 @@ def collect_code_files(code_dir, include_content=True):
     return out
 
 
+def collect_kernel_binary_sizes(code_dir):
+    """统计已编译 AICore kernel .o 体积（用于检测 TPL 多二进制膨胀与 ICache 压力）。"""
+    opp = os.path.join(code_dir, "build", "packages", "vendors", "confusion_transpose_d_custom")
+    objs = sorted(glob.glob(os.path.join(
+        opp, "op_impl", "ai_core", "tbe", "kernel", "ascend910b", "confusion_transpose_d", "*.o"
+    )))
+    sizes = {os.path.basename(p): os.path.getsize(p) for p in objs}
+    return sizes
+
+
 def build_env_for_opp(code_dir):
     env = os.environ.copy()
     ascend_home = env.get("ASCEND_HOME_PATH")
@@ -238,7 +248,7 @@ def parse_msprof_summary(prof_dir, batch_cases, parsed, msprof_iters):
 
 
 def run_batch(runner_bin, batch_cases, cases_dir, env, device_id, warmup, iters, rounds,
-              use_msprof=False, gap_us=0, l2_flush_mb=0, timeout_s=120):
+              use_msprof=False, gap_us=0, l2_flush_mb=0, boost_ms=160, timeout_s=120):
     for c in batch_cases:
         os.makedirs(os.path.join(cases_dir, str(c["case"]), "output"), exist_ok=True)
         out_file = os.path.join(cases_dir, str(c["case"]), "output", "y.bin")
@@ -268,12 +278,12 @@ def run_batch(runner_bin, batch_cases, cases_dir, env, device_id, warmup, iters,
     cases_csv = ",".join(str(c["case"]) for c in batch_cases)
     try:
         if use_msprof:
-            app_cmd = f"{runner_bin} {manifest_path} {device_id} {warmup} {iters} 1 msprof {cases_csv} {gap_us} {l2_flush_mb}"
+            app_cmd = f"{runner_bin} {manifest_path} {device_id} {warmup} {iters} 1 msprof {cases_csv} {gap_us} {l2_flush_mb} {boost_ms}"
             cmd = ["msprof", f"--output={prof_dir}", f"--application={app_cmd}"]
         else:
             cmd = [
                 runner_bin, manifest_path,
-                str(device_id), str(warmup), str(iters), str(rounds), "event", cases_csv, str(gap_us), str(l2_flush_mb),
+                str(device_id), str(warmup), str(iters), str(rounds), "event", cases_csv, str(gap_us), str(l2_flush_mb), str(boost_ms),
             ]
         try:
             proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout_s)
@@ -305,7 +315,7 @@ def run_batch(runner_bin, batch_cases, cases_dir, env, device_id, warmup, iters,
 
 def build_platform_response(pmeta, records, overall_status, total_score, vis_score, hid_score,
                             sum_us, geomean_us, wall_s, args, metric, tbest_source,
-                            compile_log="", mask_hidden=False):
+                            compile_log="", mask_hidden=False, kernel_binary_bytes=None, opt_compass=None):
     """构造严格超集对齐 cannjudge GET /api/submissions/<sid> 的返回 JSON。"""
     sub_oid = secrets.token_hex(12)
     create_time = utc_iso_now()
@@ -373,13 +383,17 @@ def build_platform_response(pmeta, records, overall_status, total_score, vis_sco
         "wall_seconds": round(wall_s, 3),
         "timing_metric": metric,
         "msprof_mode": args.msprof,
+        "profile_mode": args.profile_mode,
         "l2_flush_mb": args.l2_flush_mb,
+        "boost_ms": args.boost_ms,
         "plat_offset": args.plat_offset,
         "tbest_source": tbest_source,
         "scoring_formula": "100 / (1 + max(0, log_1.5(t / T)))",
         "warmup": args.warmup,
         "iters": args.iters,
         "rounds": args.rounds,
+        "kernel_binary_bytes": kernel_binary_bytes or {},
+        "opt_compass": opt_compass,
         "compile_log": compile_log,
     }
     return payload
@@ -410,6 +424,17 @@ def main():
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--msprof", action="store_true",
                     help="启用 CANN msprof 硬件采样（直接采集 AI Core Task Duration(us)，最贴近 cannjudge 平台）")
+    ap.add_argument("--profile-mode", choices=("warm", "cold", "l2cold", "compass"), default="warm",
+                    help="msprof 硬件采样协议: warm(默认, warm40/5+6 1650MHz, 与平台同构 MAE=0.08us) | "
+                         "cold(单点独立进程 0 warmup 1650MHz 冷ICache) | "
+                         "l2cold(每次216MiB冲刷L2测真HBM带宽) | "
+                         "compass(极限优化指明灯: warm全50点 + cold冷ICache探针 + l2cold>=64KB真HBM探针 + .o体积/ICache冲突诊断)")
+    ap.add_argument("--opt-compass", action="store_true",
+                    help="极限优化指明灯快捷开关（等价于 --msprof --profile-mode compass）")
+    ap.add_argument("--cold-cases", default="0,1,2,3,4,16",
+                    help="compass 模式下执行冷 ICache(1650MHz 单进程)探针的测点列表（默认 0,1,2,3,4,16）")
+    ap.add_argument("--boost-ms", type=int, default=160,
+                    help="msprof 模式下批前 DVFS 升频预热时长(ms，默认 160 确保 1650MHz；设为 0 关闭)")
     ap.add_argument("--gap-us", type=int, default=0,
                     help="msprof 模式下每次启动间隔(µs)")
     ap.add_argument("--l2-flush-mb", type=int, default=None,
@@ -434,14 +459,23 @@ def main():
     ap.add_argument("--out-json", help="保存完整平台超集 JSON 评测结果")
     args = ap.parse_args()
 
+    if args.opt_compass:
+        args.msprof = True
+        args.profile_mode = "compass"
+    if args.profile_mode in ("cold", "l2cold", "compass"):
+        args.msprof = True
+
     if args.warmup is None:
-        args.warmup = 40 if args.msprof else 20
+        if args.msprof:
+            args.warmup = 0 if args.profile_mode in ("cold", "l2cold") else 40
+        else:
+            args.warmup = 20
     if args.iters is None:
         args.iters = 6 if args.msprof else 100
     if args.l2_flush_mb is None:
-        args.l2_flush_mb = 0
+        args.l2_flush_mb = 216 if args.profile_mode == "l2cold" else 0
     if args.plat_offset is None:
-        args.plat_offset = 2.58 if (args.calibrate_floor and args.msprof) else 0.0
+        args.plat_offset = 2.58 if (args.calibrate_floor and args.msprof and args.profile_mode in ("warm", "compass")) else 0.0
     metric = ("msprof_us" if args.msprof else "dev_us") if args.timing_metric == "auto" else args.timing_metric
 
     pmeta = json.load(open(PLATFORM_META, "r", encoding="utf-8"))
@@ -508,18 +542,22 @@ def main():
 
     ensure_cases(args.cases, args.seed)
     env, _ = build_env_for_opp(args.code_dir)
+    kernel_bin_sizes = collect_kernel_binary_sizes(args.code_dir)
 
-    mode_label = "msprof(TaskDuration)" if args.msprof else "aclrtEvent"
+    mode_label = f"msprof/{args.profile_mode}" if args.msprof else "aclrtEvent"
     print(f"[RUN] Mode={mode_label}  Device={args.device}  warmup={args.warmup}  iters={args.iters}  "
-          f"l2_flush={args.l2_flush_mb}MiB  rounds={args.rounds}  metric={metric}  plat_offset={args.plat_offset:+.2f}us")
+          f"l2_flush={args.l2_flush_mb}MiB  boost={args.boost_ms}ms  metric={metric}  plat_offset={args.plat_offset:+.2f}us")
+    if kernel_bin_sizes:
+        max_o = max(kernel_bin_sizes.values())
+        print(f"[BIN] Kernel .o count={len(kernel_bin_sizes)}  max_size={max_o:,} B ({max_o/1024:.1f} KiB)")
     if tbest_source != "custom":
         print("[!] 隐藏 45 点 tbest 沿用可见 5 点实时 tbest 均值（平台不下发隐藏点 tbest）")
     print()
     if args.msprof:
-        print(f"{'bat':>3} {'id':>3} {'vis':>3} {'dtype':<8} {'status':<13} {'task(us)':>9} {'aiv(us)':>9} {'blk':>4}  detail")
+        print(f"{'bat':>3} {'id':>3} {'vis':>3} {'dtype':<8} {'status':<13} {'task(us)':>9} {'aiv(us)':>9} {'blk':>4} {'icm':>5}  detail")
     else:
         print(f"{'bat':>3} {'id':>3} {'vis':>3} {'dtype':<8} {'status':<13} {'dev(us)':>9} {'1x(us)':>9} {'tile(us)':>9}  detail")
-    print("-" * 92)
+    print("-" * 98)
 
     records = []
     n_batches = (len(all_cases) + BATCH_SIZE - 1) // BATCH_SIZE
@@ -530,12 +568,23 @@ def main():
             if not batch:
                 continue
 
-        batch_out = run_batch(
-            runner_bin, batch, args.cases, env,
-            args.device, args.warmup, args.iters, args.rounds,
-            use_msprof=args.msprof, gap_us=args.gap_us, l2_flush_mb=args.l2_flush_mb,
-            timeout_s=args.batch_timeout,
-        )
+        if args.msprof and args.profile_mode == "cold":
+            batch_out = {}
+            for single_c in batch:
+                one_out = run_batch(
+                    runner_bin, [single_c], args.cases, env,
+                    args.device, args.warmup, args.iters, args.rounds,
+                    use_msprof=True, gap_us=args.gap_us, l2_flush_mb=args.l2_flush_mb,
+                    boost_ms=args.boost_ms, timeout_s=args.batch_timeout,
+                )
+                batch_out.update(one_out)
+        else:
+            batch_out = run_batch(
+                runner_bin, batch, args.cases, env,
+                args.device, args.warmup, args.iters, args.rounds,
+                use_msprof=args.msprof, gap_us=args.gap_us, l2_flush_mb=args.l2_flush_mb,
+                boost_ms=args.boost_ms, timeout_s=args.batch_timeout,
+            )
 
         batch_failed = False
         for c in batch:
@@ -618,7 +667,9 @@ def main():
             if raw_t is None:
                 raw_t = res.get("dev_us")
             cal_t = round(raw_t + args.plat_offset, 6) if raw_t is not None else None
-            floor_proj_t = round(raw_t + 2.58, 6) if (raw_t is not None and args.msprof) else cal_t
+            floor_proj_t = round(raw_t + 2.58, 6) if (raw_t is not None and args.msprof and args.profile_mode in ("warm", "compass")) else cal_t
+            stars_oh = (round(res["msprof_us"] - res["aiv_us"], 4)
+                        if (res.get("msprof_us") is not None and res.get("aiv_us") is not None) else None)
             case_s100 = round(score_case_100(cal_t, tb[cid]), 4) if st == "Pass" else 0
             rec = {
                 **base_fields,
@@ -632,6 +683,7 @@ def main():
                 "floor_calibrated_us": floor_proj_t,
                 "msprof_us": res.get("msprof_us"),
                 "aiv_us": res.get("aiv_us"),
+                "stars_overhead_us": stars_oh,
                 "block_num": res.get("block_num"),
                 "icache_miss_rate": res.get("icache_miss_rate"),
                 "iter_durations_us": res.get("iter_durations_us"),
@@ -648,11 +700,118 @@ def main():
                 mp = f"{res['msprof_us']:.3f}" if res.get("msprof_us") is not None else "-"
                 av = f"{res['aiv_us']:.3f}" if res.get("aiv_us") is not None else "-"
                 bk = f"{res['block_num']}" if res.get("block_num") is not None else "-"
+                ic = f"{res['icache_miss_rate']:.2f}" if res.get("icache_miss_rate") is not None else "-"
                 print(f"{b:>3} {cid:>3} {vis_tag:>3} {c['dtype']:<8} {st:<13} "
-                      f"{mp:>9} {av:>9} {bk:>4}  {detail}")
+                      f"{mp:>9} {av:>9} {bk:>4} {ic:>5}  {detail}")
             else:
                 print(f"{b:>3} {cid:>3} {vis_tag:>3} {c['dtype']:<8} {st:<13} "
                       f"{res['dev_us']:>9.3f} {res['single_dev_us']:>9.3f} {res['tiling_us']:>9.3f}  {detail}")
+
+    opt_compass_summary = None
+    if args.msprof and args.profile_mode == "compass":
+        rec_by_id = {r["case"]: r for r in records}
+        case_by_id = {c["case"]: c for c in all_cases}
+        cold_ids = [int(x) for x in args.cold_cases.split(",") if x.strip() and int(x) in rec_by_id]
+        large_ids = [
+            c["case"] for c in all_cases
+            if c["case"] in rec_by_id and (c["elements"] * DTYPE_BYTES[c["dtype"]]) >= 65536
+        ]
+
+        print("\n[COMPASS] Pass B: 冷 ICache / 多核冷启动探针 (1650 MHz, 1-proc/case, warmup=0, iters=6) ...")
+        cold_probe = {}
+        for cid in cold_ids:
+            out_c = run_batch(
+                runner_bin, [case_by_id[cid]], args.cases, env,
+                args.device, 0, args.iters, 1,
+                use_msprof=True, gap_us=0, l2_flush_mb=0,
+                boost_ms=args.boost_ms, timeout_s=args.batch_timeout,
+            ).get(cid, {})
+            if out_c.get("msprof_us") is not None:
+                r = rec_by_id[cid]
+                r["cold_icache_us"] = round(out_c["msprof_us"], 4)
+                r["cold_aiv_us"] = round(out_c["aiv_us"], 4) if out_c.get("aiv_us") is not None else None
+                r["cold_icache_miss_rate"] = out_c.get("icache_miss_rate")
+                r["cold_iter_durations_us"] = out_c.get("iter_durations_us")
+                cold_probe[str(cid)] = {
+                    "warm_us": round(r["msprof_us"], 4) if r.get("msprof_us") is not None else None,
+                    "cold_icache_us": r["cold_icache_us"],
+                    "cold_delta_us": round(r["cold_icache_us"] - r["msprof_us"], 4) if r.get("msprof_us") is not None else None,
+                    "cold_icm": r["cold_icache_miss_rate"],
+                    "block_num": r.get("block_num"),
+                }
+
+        hbm_probe = {}
+        if large_ids:
+            print(f"[COMPASS] Pass C: 冷 L2 真 HBM 带宽探针 (>=64KB 测点 {large_ids}, 216MiB L2 flush) ...")
+            l2_out = run_batch(
+                runner_bin, [case_by_id[cid] for cid in large_ids], args.cases, env,
+                args.device, 0, args.iters, 1,
+                use_msprof=True, gap_us=0, l2_flush_mb=216,
+                boost_ms=args.boost_ms, timeout_s=args.batch_timeout,
+            )
+            for cid in large_ids:
+                out_l = l2_out.get(cid, {})
+                if out_l.get("msprof_us") is not None:
+                    r = rec_by_id[cid]
+                    nbytes = case_by_id[cid]["elements"] * DTYPE_BYTES[case_by_id[cid]["dtype"]]
+                    l2_us = round(out_l["msprof_us"], 4)
+                    gbps = round((2.0 * nbytes) / max(l2_us, 1e-6) / 1e3, 2)
+                    r["l2cold_us"] = l2_us
+                    r["l2cold_aiv_us"] = round(out_l["aiv_us"], 4) if out_l.get("aiv_us") is not None else None
+                    r["hbm_gbps"] = gbps
+                    hbm_probe[str(cid)] = {
+                        "bytes": nbytes,
+                        "warm_us": round(r["msprof_us"], 4) if r.get("msprof_us") is not None else None,
+                        "l2cold_us": l2_us,
+                        "hbm_gbps": gbps,
+                        "roofline_pct": round(gbps / 1088.0 * 100.0, 1),
+                        "block_num": r.get("block_num"),
+                    }
+
+        warnings = []
+        for r in records:
+            if r.get("icache_miss_rate") is not None and r["icache_miss_rate"] >= 0.02:
+                warnings.append(
+                    f"case {r['case']}: warm icache_miss_rate={r['icache_miss_rate']:.2f} (>=0.02, 疑似热点指令对齐/ICache抖动)"
+                )
+            nbytes = r["elements"] * DTYPE_BYTES[r["dtype"]]
+            if nbytes <= 1024 and (r.get("block_num") or 1) > 1:
+                warnings.append(
+                    f"case {r['case']}: 微小张量({nbytes}B) 启动了 blk={r['block_num']} (>1 在平台/冷核会带来 +0.5~+1.0us 多核启动开销)"
+                )
+            if nbytes >= (1 << 20) and r.get("hbm_gbps") is not None and r["hbm_gbps"] < 600.0:
+                warnings.append(
+                    f"case {r['case']}: 大张量({nbytes//1024}KB) 真HBM带宽仅 {r['hbm_gbps']:.1f} GB/s ({r['hbm_gbps']/1088.0*100:.1f}% Roofline)"
+                )
+        if kernel_bin_sizes and max(kernel_bin_sizes.values()) > 200_000:
+            warnings.append(
+                f"kernel .o 最大体积 {max(kernel_bin_sizes.values()):,} B (>200KB, 注意 TPL/代码膨胀对 ICache 影响)"
+            )
+
+        opt_compass_summary = {
+            "cold_icache_probe": cold_probe,
+            "cold_l2_hbm_probe": hbm_probe,
+            "warnings": warnings,
+            "roofline_hbm_peak_gbps": 1088.0,
+            "floor_calibration_blk1_us": 2.58,
+        }
+        print("\n=== [OPT COMPASS] 极限优化无盲区诊断 ===")
+        if cold_probe:
+            print("  [冷 ICache 探针 (1650MHz, 暴露 TPipe/ICachePreLoad/blk>1/代码膨胀)]")
+            for k, v in cold_probe.items():
+                print(f"    case {int(k):2d} (blk={v['block_num']:>2}): warm={v['warm_us']:.3f}us  cold={v['cold_icache_us']:.3f}us  "
+                      f"delta={v['cold_delta_us']:+.3f}us  cold_icm={v['cold_icm']:.2f}")
+        if hbm_probe:
+            print("  [冷 L2 真 HBM 带宽探针 (216MiB 冲刷, Roofline=1088 GB/s)]")
+            for k, v in hbm_probe.items():
+                print(f"    case {int(k):2d} ({v['bytes']//1024:>4}KB, blk={v['block_num']:>2}): warm={v['warm_us']:.3f}us  "
+                      f"l2cold={v['l2cold_us']:.3f}us  HBM={v['hbm_gbps']:6.1f} GB/s ({v['roofline_pct']:4.1f}%)")
+        if warnings:
+            print("  [自动瓶颈/反模式告警]")
+            for w in warnings:
+                print(f"    ! {w}")
+        else:
+            print("  [自动瓶颈/反模式告警] 无")
 
     wall_s = time.perf_counter() - t_wall0
     overall_status = determine_overall_status(records)
@@ -687,6 +846,7 @@ def main():
             pmeta, records, overall_status, total_score, vis_score, hid_score,
             sum_all_us, geomean_us, wall_s, args, metric, tbest_source,
             compile_log="", mask_hidden=args.mask_hidden,
+            kernel_binary_bytes=kernel_bin_sizes, opt_compass=opt_compass_summary,
         )
         with open(args.out_json, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)

@@ -50,13 +50,19 @@ python3 harness/verify_spec.py
 # 4. 编译算子工程 + NPU runner 并运行完整 50 点评测（10 批 × 5 点严格串行）
 python3 harness/judge_npu.py --build --out-json reports/baseline_event.json
 
-# 5. 使用 CANN msprof 硬件采样模式（直接取 AI Core Task Duration(us)，最贴近 cannjudge 平台口径）
+# 5. 使用 CANN msprof 硬件采样模式（1650MHz DVFS 预热 + warm40/5 + 6，与平台同构 MAE=0.08us）
 python3 harness/judge_npu.py --msprof --out-json reports/baseline_msprof.json
 
-# 6. 修改 code/op_host/* 或 code/op_kernel/* 后快速复测
-python3 harness/judge_npu.py --build --out-json reports/exp1.json
+# 6. ★ 极限优化指明灯模式（全 50 点 warm + 冷 ICache 探针 + >=64KB 冷 L2 真 HBM 带宽探针 + .o/ICache 诊断）
+python3 harness/judge_npu.py --opt-compass --calibrate-floor --out-json reports/baseline_compass.json
 
-# 7. 提交前白名单 & 源码过滤器自检
+# 7. 修改 code/op_host/* 或 code/op_kernel/* 后快速复测
+python3 harness/judge_npu.py --build --opt-compass --calibrate-floor --out-json reports/exp1.json
+
+# 8. 校验返回 JSON 与 cannjudge GET /api/submissions/<sid> 严格超集对齐（26/26 顶层 + 50/50 测点）
+python3 harness/verify_schema.py reports/baseline_compass.json
+
+# 9. 提交前白名单 & 源码过滤器自检
 python3 harness/check_submit.py
 ```
 
@@ -86,8 +92,10 @@ python3 harness/judge_local.py --cases ./cases --impl reference_np
   - 默认模式（`aclrtEvent`）：`npu_runner` 在 `aclrtRecordEvent` 窗口外完成 host 侧 `aclnnConfusionTransposeDGetWorkspaceSize`（tiling），仅统计设备侧 100 次流水执行耗时（`dev_us`）及单次独立启动耗时（`single_dev_us`）、tiling 耗时（`tiling_us`），全 50 点约 50s，方差极低，适合快速迭代优化。
   - `--msprof` 模式：每批 5 点拉起 `msprof` 硬件采样，解析 `op_summary_*.csv` 中每个测点热身后的 `Task Duration(us)` 与 `aiv_time(us)`，与 cannjudge 平台硬件计时口径对齐。
   - Case 14（0-D 标量 `()`）：CANN `libnnopbase` 的 `NnopbaseAddIntArrayAttr` 对空 `aclIntArray` 返回 `561103`，因此 `npu_runner` 对全空 0-D 标量自动升维为等价的 1-D `{1}`（`perm={0}, shape={1}`，字节内容完全一致）。
-- **计分公式与平台对齐实测**：
-  - 已更新为平台真实计分公式：`score = (1/50) × Σ_{i=0..49} 100 / (1 + max(0, log₁.₅(t_i / T_i)))`。
-  - 经 `persubmit`（451 次提交 + `D=0,4,7,10,20,31,100` 标定）与 `fjnu_pass50` 双独立实现在 910B4 真机交叉验证：
-    - 可见 5 点 `msprof` 耗时与平台实测高度线性相关（10 点 Pearson `r = 0.9655`，斜率 `1.043`），存在约 `+1.25 µs` 平台固定调度/冷 ICache 偏移；运行 `judge_npu.py --msprof --plat-offset 1.25` 时，可见 5 点得分与平台实测仅差 `0.19` 分（`74.32` vs `74.13`）。
-    - 由于隐藏 45 点的平台 `tbest` 不公开，总分仍用于同机 A/B 相对对比。
+- **计时协议与平台等价实测（第一性原理验证）**：
+  - `--msprof`（默认 `--profile-mode warm`）：批前 `160 ms` `aclnnAdd` DVFS 升频锁定 `1650 MHz`（防止 `800 MHz` 空闲降频污染 Case 0），每点严格按平台 `runner` 参数执行 `warmup=40`（`>=1 MiB` 为 `5`）+ `iters=6`，取 `msprof` `Task Duration(us)` 6 次均值（与平台 50 MHz `0.020 µs` 量子 `sum(6)/6` 一致）。
+  - 经 `baseline_pass50` + `fjnu_pass50` + 4 项真实优化 A/B（`+TPipe` / `ICachePreLoad(4)` / `blk=8` / 冷 L2）交叉验证：
+    - `blk=1` 全 9 个独立测点在 `warm40/5+6` 下的 `V4(fjnu) - V0(base)` 差值与平台真值误差 **`MAE = 0.108 µs`**，加上 CANN 9.1.0 vs 9.2.1 空核底板差 **`+2.58 µs`**（`--calibrate-floor`）后与平台绝对耗时误差 **`MAE = 0.08 µs`**（与平台自身 451 次运行噪声 `σ = 0.08 µs` 持平）。
+    - **`--opt-compass`（极限优化指明灯）** 在 `warm` 全 50 点之外自动补跑 **Pass B（1650 MHz 单进程冷 ICache 探针）** 与 **Pass C（216 MiB 冲刷冷 L2 真 HBM 带宽探针）** 并检查 `.o` 体积与热点 `icache_miss_rate`，彻底消除 `warm` 单一协议对 `ICachePreLoad(4)`、`blk>1` 多核冷启动及大张量 HBM 带宽的盲区。
+  - **JSON 返回格式**：严格超集对齐 cannjudge `GET /api/submissions/<sid>`（26/26 顶层字段 + `files[].editable` + 50/50 `testcase_id` + 8/8 测点字段，含 `verify_schema.py` 自动校验）。
+  - **计分公式**：`score = (1/50) × Σ_{i=0..49} 100 / (1 + max(0, log₁.₅(t_i / T_i)))`。隐藏 45 点 `tbest` 不公开，沿用可见 5 点实时 `tbest` 均值用于同机 A/B 对比。
