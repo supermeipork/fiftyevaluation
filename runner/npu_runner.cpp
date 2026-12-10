@@ -504,6 +504,18 @@ int main(int argc, char** argv) {
         check_acl(aclrtCreateEvent(&ev_start), "aclrtCreateEvent(start)");
         check_acl(aclrtCreateEvent(&ev_end), "aclrtCreateEvent(end)");
 
+        // One-time DVFS clock wakeup before Case 0: Ascend 910B4 idles at 800 MHz and takes
+        // ~120ms of AICore activity to boost to rated 1650 MHz. Boost once so Case 0 is never
+        // distorted by 800 MHz DVFS ramp-up (excluded from ConfusionTransposeD op_summary rows).
+        if (msprof_mode) {
+            L2Flusher dvfs_booster(48);
+            auto t_boost0 = std::chrono::steady_clock::now();
+            while (std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - t_boost0).count() < 160.0) {
+                dvfs_booster.flush(stream);
+            }
+        }
+
         int failures = 0;
         {
             L2Flusher flusher(l2_flush_mb);
