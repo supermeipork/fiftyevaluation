@@ -196,7 +196,7 @@ def parse_msprof_summary(prof_dir, batch_cases, parsed, msprof_iters):
         cursor += n_tasks
 
 
-def run_batch(runner_bin, batch_cases, cases_dir, env, device_id, warmup, iters, rounds, use_msprof=False):
+def run_batch(runner_bin, batch_cases, cases_dir, env, device_id, warmup, iters, rounds, use_msprof=False, gap_us=0):
     for c in batch_cases:
         os.makedirs(os.path.join(cases_dir, str(c["case"]), "output"), exist_ok=True)
         out_file = os.path.join(cases_dir, str(c["case"]), "output", "y.bin")
@@ -226,12 +226,12 @@ def run_batch(runner_bin, batch_cases, cases_dir, env, device_id, warmup, iters,
     cases_csv = ",".join(str(c["case"]) for c in batch_cases)
     try:
         if use_msprof:
-            app_cmd = f"{runner_bin} {manifest_path} {device_id} {warmup} {iters} 1 msprof {cases_csv}"
+            app_cmd = f"{runner_bin} {manifest_path} {device_id} {warmup} {iters} 1 msprof {cases_csv} {gap_us}"
             cmd = ["msprof", f"--output={prof_dir}", f"--application={app_cmd}"]
         else:
             cmd = [
                 runner_bin, manifest_path,
-                str(device_id), str(warmup), str(iters), str(rounds), "event", cases_csv,
+                str(device_id), str(warmup), str(iters), str(rounds), "event", cases_csv, str(gap_us),
             ]
         proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
         parsed = {}
@@ -268,6 +268,8 @@ def main():
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--msprof", action="store_true",
                     help="启用 CANN msprof 硬件采样（直接采集 AI Core Task Duration(us)，最贴近 cannjudge 平台）")
+    ap.add_argument("--gap-us", type=int, default=0,
+                    help="msprof 模式下每次启动间隔(µs)，如 200 可模拟平台冷 ICache 态")
     ap.add_argument("--only", help="仅跑指定测点（逗号分隔），如 0,1,2,3,4")
     ap.add_argument("--tbest", help="50 个逗号分隔 tbest(µs) 或 JSON 文件路径")
     ap.add_argument("--fail-fast-batch", action="store_true",
@@ -335,7 +337,7 @@ def main():
         batch_out = run_batch(
             runner_bin, batch, args.cases, env,
             args.device, args.warmup, args.iters, args.rounds,
-            use_msprof=args.msprof,
+            use_msprof=args.msprof, gap_us=args.gap_us,
         )
 
         batch_failed = False

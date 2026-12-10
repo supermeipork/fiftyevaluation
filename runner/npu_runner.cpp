@@ -12,6 +12,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -205,7 +206,7 @@ struct WorkspacePool {
 };
 
 void run_one_case(const CaseSpec& c, aclrtStream stream, aclrtEvent ev_start, aclrtEvent ev_end,
-                  int warmup, int iters, int rounds, bool msprof_mode) {
+                  int warmup, int iters, int rounds, bool msprof_mode, int gap_us) {
     aclDataType dt = parse_dtype(c.dtype);
     std::vector<char> host_x = read_bin(c.case_dir + "/input/x.bin", c.x_bytes);
 
@@ -259,6 +260,7 @@ void run_one_case(const CaseSpec& c, aclrtStream stream, aclrtEvent ev_start, ac
         // Exact cannjudge-style synced launches for msprof op_summary_*.csv parsing:
         // total tasks per case = 1 (correctness) + warmup + iters
         for (int w = 0; w < warmup; ++w) {
+            if (gap_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(gap_us));
             uint64_t ws = 0;
             aclOpExecutor* ex = nullptr;
             check_acl(aclnnConfusionTransposeDGetWorkspaceSize(
@@ -274,6 +276,7 @@ void run_one_case(const CaseSpec& c, aclrtStream stream, aclrtEvent ev_start, ac
         double sum_tiling = 0.0;
         double sum_ev = 0.0;
         for (int i = 0; i < iters; ++i) {
+            if (gap_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(gap_us));
             uint64_t ws = 0;
             aclOpExecutor* ex = nullptr;
             auto t0 = std::chrono::steady_clock::now();
@@ -302,6 +305,7 @@ void run_one_case(const CaseSpec& c, aclrtStream stream, aclrtEvent ev_start, ac
         }
     } else {
         for (int w = 0; w < warmup; ++w) {
+            if (gap_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(gap_us));
             uint64_t ws = 0;
             aclOpExecutor* ex = nullptr;
             check_acl(aclnnConfusionTransposeDGetWorkspaceSize(
@@ -398,7 +402,7 @@ void run_one_case(const CaseSpec& c, aclrtStream stream, aclrtEvent ev_start, ac
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::cerr << "Usage: npu_runner <manifest.tsv> [device_id=0] [warmup=20] [iters=100] [rounds=3] [mode=event|msprof]\n";
+        std::cerr << "Usage: npu_runner <manifest.tsv> [device_id=0] [warmup=20] [iters=100] [rounds=3] [mode=event|msprof] [cases_csv] [gap_us=0]\n";
         return 1;
     }
     std::string manifest_path = argv[1];
@@ -407,6 +411,7 @@ int main(int argc, char** argv) {
     int iters = argc > 4 ? std::stoi(argv[4]) : 100;
     int rounds = argc > 5 ? std::stoi(argv[5]) : 3;
     bool msprof_mode = (argc > 6 && std::string(argv[6]) == "msprof");
+    int gap_us = argc > 8 ? std::stoi(argv[8]) : 0;
 
     bool acl_inited = false;
     bool dev_set = false;
@@ -427,7 +432,7 @@ int main(int argc, char** argv) {
         int failures = 0;
         for (const auto& c : specs) {
             try {
-                run_one_case(c, stream, ev_start, ev_end, warmup, iters, rounds, msprof_mode);
+                run_one_case(c, stream, ev_start, ev_end, warmup, iters, rounds, msprof_mode, gap_us);
             } catch (const std::exception& e) {
                 failures++;
                 std::cout << "CASE_RESULT "
