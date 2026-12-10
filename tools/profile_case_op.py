@@ -2,8 +2,8 @@
 # -*- coding: utf-8 -*-
 """单点 msprof op (msopprof) 8-CSV 细粒度 PMU 剖析工具（Ascend 910B4）。
 
-对指定瓶颈测点运行 msprof op，提取 PipeUtilization / Memory / MemoryUB / L2Cache /
-ResourceConflictRatio，输出结构化 JSON（可直接喂入 ascend-rag build_optimization_brief）。
+对指定瓶颈测点运行 msprof op，提取 OpBasicInfo / PipeUtilization / Memory / MemoryUB /
+L2Cache / ResourceConflictRatio 的精确硬件状态向量（可直接喂入 ascend-rag build_optimization_brief）。
 
 用法:
   source env.sh
@@ -26,75 +26,117 @@ sys.path.insert(0, os.path.join(ROOT, "harness"))
 from judge_npu import CASES_SPEC, DTYPE_BYTES, build_env_for_opp, fmt_shape  # noqa: E402
 
 
-def parse_op_csvs(out_dir):
-    """解析 msprof op 输出目录中的所有 CSV，返回按文件名聚合的最后一次 ConfusionTransposeD 记录。"""
-    csv_files = sorted(glob.glob(os.path.join(out_dir, "**", "*.csv"), recursive=True))
+def to_float(v):
+    if v is None:
+        return None
+    s = str(v).strip().replace("%", "")
+    if not s or s.upper() in ("NA", "N/A", "NAN", "-"):
+        return None
+    try:
+        return float(s)
+    except Exception:
+        return None
+
+
+def find_target_opprof_dir(out_dir):
+    """在 msprof op 输出目录中定位 ConfusionTransposeD 对应的 OPPROF_* 子目录。"""
+    op_dirs = sorted(glob.glob(os.path.join(out_dir, "OPPROF_*")))
+    # 优先选 OpBasicInfo.csv 里含 ConfusionTransposeD 的最后一个目录（热身后）
+    matched = []
+    for d in op_dirs:
+        bi = os.path.join(d, "OpBasicInfo.csv")
+        if os.path.isfile(bi):
+            txt = open(bi, "r", encoding="utf-8", errors="replace").read()
+            if "ConfusionTransposeD" in txt or "confusion_transpose" in txt.lower():
+                matched.append(d)
+    if matched:
+        return matched[-1]
+    return op_dirs[-1] if op_dirs else None
+
+
+def parse_opprof_dir(op_dir):
+    """解析 OPPROF_* 下的全部 CSV，聚合多核 (block_id 0..N-1) 均值与峰值。"""
+    csv_files = sorted(glob.glob(os.path.join(op_dir, "*.csv")))
     tables = {}
+    agg = {}
+    basic = {}
+
     for path in csv_files:
         base = os.path.basename(path)
         with open(path, "r", encoding="utf-8", errors="replace") as f:
             rows = list(csv.DictReader(f))
         if not rows:
             continue
-        # 优先筛选 ConfusionTransposeD 行；若表本身无 Name 列则取全部行
-        ctd_rows = []
+        tables[base] = rows
+        if base == "OpBasicInfo.csv":
+            r0 = rows[0]
+            for k, v in r0.items():
+                if k and k.strip():
+                    fv = to_float(v)
+                    basic[k.strip()] = fv if fv is not None else (v.strip() if v else "")
+            continue
+
+        # 其余 CSV 每行对应一个 block_id (vector0 / cube0 等)
+        col_vals = {}
         for r in rows:
-            name_val = (r.get("Op Name") or r.get("Name") or r.get("Kernel Name")
-                        or r.get("OP Type") or "")
-            if "confusion_transpose" in name_val.lower() or "confusiontransposed" in name_val.lower():
-                ctd_rows.append(r)
-        picked = ctd_rows if ctd_rows else rows
-        tables[base] = picked
-    return tables
+            for k, v in r.items():
+                if not k or not k.strip() or k.strip() in ("block_id", "sub_block_id"):
+                    continue
+                fv = to_float(v)
+                if fv is not None:
+                    col_vals.setdefault(k.strip(), []).append(fv)
+        for k, vals in col_vals.items():
+            agg[k] = round(sum(vals) / len(vals), 6)
+            if k in ("aiv_time(us)", "aiv_scalar_ratio", "aiv_mte2_ratio", "aiv_mte3_ratio"):
+                agg[f"{k}__max"] = round(max(vals), 6)
 
+    def pick(*keys):
+        for k in keys:
+            if k in basic and isinstance(basic[k], (int, float)):
+                return basic[k]
+            if k in agg:
+                return agg[k]
+        return None
 
-def extract_key_metrics(tables):
-    """抽取给 RAG build_optimization_brief 用的核心硬件状态向量。"""
-    flat = {}
-    for fname, rows in tables.items():
-        # 取最后一次 launch（热身后）或全部指标行
-        if len(rows) > 1 and ("Metric" in rows[0] or "Item" in rows[0]):
-            for r in rows:
-                k = r.get("Metric") or r.get("Item") or ""
-                v = r.get("Value") or r.get("value") or ""
-                if k:
-                    flat[f"{fname}:{k}"] = v
-        else:
-            row = rows[-1]
-            for k, v in row.items():
-                if k and v not in (None, "", "N/A"):
-                    flat[k.strip()] = v.strip()
-
-    def to_float(val):
-        try:
-            return float(str(val).replace("%", "").strip())
-        except Exception:
-            return None
-
-    # 标准化常用字段名（兼容不同 CANN msopprof 版本列名）
-    aliases = {
-        "duration_us": ["Task Duration(us)", "Duration(us)", "aiv_time(us)"],
-        "aiv_vec_ratio": ["aiv_vec_ratio", "vec_ratio", "Vector Ratio"],
-        "aiv_scalar_ratio": ["aiv_scalar_ratio", "scalar_ratio", "Scalar Ratio"],
-        "aiv_mte2_ratio": ["aiv_mte2_ratio", "mte2_ratio", "MTE2 Ratio"],
-        "aiv_mte3_ratio": ["aiv_mte3_ratio", "mte3_ratio", "MTE3 Ratio"],
-        "aiv_icache_miss_rate": ["aiv_icache_miss_rate", "icache_miss_rate"],
-        "ub_read_bw_gbs": ["ub_read_bw(GB/s)", "UB Read Bandwidth(GB/s)"],
-        "ub_write_bw_gbs": ["ub_write_bw(GB/s)", "UB Write Bandwidth(GB/s)"],
-        "l2_read_hit_rate": ["l2_read_hit_rate", "L2 Read Hit Rate", "read_hit_rate"],
-        "l2_write_hit_rate": ["l2_write_hit_rate", "L2 Write Hit Rate", "write_hit_rate"],
-        "ub_bank_conflict": ["ub_bank_conflict", "r_bank_conflict", "w_bank_conflict",
-                             "aiv_vec_bankgroup_cflt_ratio", "aiv_vec_bank_cflt_ratio"],
+    summary = {
+        "op_name": basic.get("Op Name"),
+        "task_duration_us": pick("Task Duration(us)"),
+        "block_dim": int(basic["Block Dim"]) if isinstance(basic.get("Block Dim"), (int, float)) else None,
+        "current_freq_mhz": pick("Current Freq"),
+        "aiv_time_us": pick("aiv_time(us)"),
+        "aiv_time_max_us": pick("aiv_time(us)__max"),
+        "aiv_total_cycles": pick("aiv_total_cycles"),
+        "aiv_vec_ratio": pick("aiv_vec_ratio"),
+        "aiv_scalar_ratio": pick("aiv_scalar_ratio"),
+        "aiv_scalar_time_us": pick("aiv_scalar_time(us)"),
+        "aiv_mte2_ratio": pick("aiv_mte2_ratio"),
+        "aiv_mte2_time_us": pick("aiv_mte2_time(us)"),
+        "aiv_mte2_active_bw_gbs": pick("aiv_mte2_active_bw(GB/s)"),
+        "aiv_mte3_ratio": pick("aiv_mte3_ratio"),
+        "aiv_mte3_time_us": pick("aiv_mte3_time(us)"),
+        "aiv_mte3_active_bw_gbs": pick("aiv_mte3_active_bw(GB/s)"),
+        "aiv_icache_miss_rate": pick("aiv_icache_miss_rate"),
+        "aiv_ub_read_bw_vec_gbs": pick("aiv_ub_read_bw_vector(GB/s)"),
+        "aiv_ub_write_bw_vec_gbs": pick("aiv_ub_write_bw_vector(GB/s)"),
+        "aiv_ub_read_bw_scalar_gbs": pick("aiv_ub_read_bw_scalar(GB/s)"),
+        "aiv_ub_write_bw_scalar_gbs": pick("aiv_ub_write_bw_scalar(GB/s)"),
+        "aiv_main_mem_read_bw_gbs": pick("aiv_main_mem_read_bw(GB/s)"),
+        "aiv_main_mem_write_bw_gbs": pick("aiv_main_mem_write_bw(GB/s)"),
+        "read_main_mem_kb": pick("read_main_memory_datas(KB)"),
+        "write_main_mem_kb": pick("write_main_memory_datas(KB)"),
+        "l2_read_hit_pct": pick("aiv_read_hit_rate(%)"),
+        "l2_write_hit_pct": pick("aiv_write_hit_rate(%)"),
+        "l2_total_hit_pct": pick("aiv_total_hit_rate(%)"),
+        "vec_bankgroup_cflt": pick("aiv_vec_bankgroup_cflt_ratio"),
+        "vec_bank_cflt": pick("aiv_vec_bank_cflt_ratio"),
+        "vec_mte_cflt": pick("aiv_vec_mte_cflt_ratio"),
+        "mte2_wait_ratio": pick("aiv_mte2_wait_ratio"),
+        "mte3_wait_ratio": pick("aiv_mte3_wait_ratio"),
+        "scalar_wait_ib_us": pick("aiv_scalar_wait_ib_time(us)"),
+        "scalar_wait_us": pick("aiv_scalar_wait_time(us)"),
     }
-    summary = {}
-    lower_flat = {k.lower(): v for k, v in flat.items()}
-    for std_k, cand_list in aliases.items():
-        for cand in cand_list:
-            if cand.lower() in lower_flat:
-                fv = to_float(lower_flat[cand.lower()])
-                summary[std_k] = fv if fv is not None else lower_flat[cand.lower()]
-                break
-    return summary, flat
+    summary = {k: v for k, v in summary.items() if v is not None}
+    return summary, sorted(tables.keys()), basic, agg
 
 
 def main():
@@ -104,9 +146,9 @@ def main():
     ap.add_argument("--runner-bin", default=os.path.join(ROOT, "runner", "build", "npu_runner"))
     ap.add_argument("--cases", default=os.path.join(ROOT, "cases"))
     ap.add_argument("--device", type=int, default=int(os.environ.get("DEVICE_ID", "0")))
-    ap.add_argument("--warmup", type=int, default=2, help="热身次数（msprof op kernel replay 会自动重放）")
+    ap.add_argument("--warmup", type=int, default=2, help="跳过前 warmup 次 launch，采集热身后 1 次")
     ap.add_argument("--l2-flush-mb", type=int, default=0, help=">0 时每次前清 L2（如大张量设 216）")
-    ap.add_argument("--boost-ms", type=int, default=160)
+    ap.add_argument("--boost-ms", type=int, default=0, help="msprof op 内默认 0（replay 本身已升至 1650MHz）")
     ap.add_argument("--metrics", default="PipeUtilization,Memory,MemoryUB,L2Cache,ResourceConflictRatio")
     ap.add_argument("--keep-dir", help="保留完整 msprof op 原始 8-CSV 目录")
     ap.add_argument("--out-json", help="保存解析后的 PMU JSON")
@@ -137,7 +179,7 @@ def main():
             "msprof", "op",
             f"--output={out_dir}",
             f"--aic-metrics={args.metrics}",
-            "--kernel-name=confusion_transpose_d",
+            "--kernel-name=ConfusionTransposeD",
             f"--launch-skip-before-match={args.warmup}",
             "--launch-count=1",
             "--replay-mode=kernel",
@@ -151,8 +193,17 @@ def main():
             print(r.stderr[-1200:])
             return 1
 
-        tables = parse_op_csvs(out_dir)
-        summary, raw_flat = extract_key_metrics(tables)
+        op_dir = find_target_opprof_dir(out_dir)
+        if not op_dir:
+            print("[WARN] --kernel-name=ConfusionTransposeD 未匹配，自动回退无过滤模式重试 ...")
+            cmd_fb = [x for x in cmd if not x.startswith("--kernel-name=") and not x.startswith("--launch-skip-before-match=")]
+            r = subprocess.run(cmd_fb, env=env, capture_output=True, text=True, timeout=180)
+            op_dir = find_target_opprof_dir(out_dir)
+            if not op_dir:
+                print("[ERROR] 仍未生成 OPPROF 目录:\n", r.stdout[-800:])
+                return 1
+
+        summary, csv_names, basic, agg = parse_opprof_dir(op_dir)
         payload = {
             "case": args.case,
             "dtype": c["dtype"],
@@ -163,13 +214,15 @@ def main():
             "transpose_first": c["transpose_first"],
             "bytes": nbytes,
             "l2_flush_mb": args.l2_flush_mb,
-            "csv_files": sorted(tables.keys()),
+            "opprof_dir": op_dir if args.keep_dir else os.path.basename(op_dir),
+            "csv_files": csv_names,
             "msprof_metrics": summary,
-            "all_fields": raw_flat,
+            "basic_info": basic,
+            "all_agg_metrics": agg,
         }
-        print("\n=== msprof op Key Hardware State Vector ===")
+        print("\n=== msprof op Hardware State Vector (ready for build_optimization_brief) ===")
         print(json.dumps(summary, indent=2, ensure_ascii=False))
-        print(f"CSV tables parsed ({len(tables)}): {sorted(tables.keys())}")
+        print(f"CSV tables parsed ({len(csv_names)}): {csv_names}")
         if args.out_json:
             os.makedirs(os.path.dirname(os.path.abspath(args.out_json)), exist_ok=True)
             json.dump(payload, open(args.out_json, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
