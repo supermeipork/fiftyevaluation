@@ -48,12 +48,15 @@ bash harness/check_hardware.sh
 python3 harness/verify_spec.py
 
 # 4. 编译算子工程 + NPU runner 并运行完整 50 点评测（10 批 × 5 点严格串行）
-python3 harness/judge_npu.py --build --out-json reports/baseline.json
+python3 harness/judge_npu.py --build --out-json reports/baseline_event.json
 
-# 5. 修改 code/op_host/* 或 code/op_kernel/* 后快速复测
+# 5. 使用 CANN msprof 硬件采样模式（直接取 AI Core Task Duration(us)，最贴近 cannjudge 平台口径）
+python3 harness/judge_npu.py --msprof --out-json reports/baseline_msprof.json
+
+# 6. 修改 code/op_host/* 或 code/op_kernel/* 后快速复测
 python3 harness/judge_npu.py --build --out-json reports/exp1.json
 
-# 6. 提交前白名单 & 源码过滤器自检
+# 7. 提交前白名单 & 源码过滤器自检
 python3 harness/check_submit.py
 ```
 
@@ -79,4 +82,8 @@ python3 harness/judge_local.py --cases ./cases --impl reference_np
 
 - **硬件 6 项指标全对齐**：Ascend 910B4 / AIC 20 / AIV 40 / HBM 32 GiB / L2 168 MiB / UB 192 KiB / Driver 25.5.1。
 - **CANN 版本说明**：平台判题容器使用 CANN 9.1.0；本 910B4 Notebook 宿主机驱动下 CANN 9.1.0 `aclInit` 会触发 `init SoC version failed (500000)`，运行需使用镜像自带的 **CANN 9.2.1**（见 `docs/02-software-stack.md` 与实测验证）。
-- **计时说明**：`npu_runner` 在 `aclrtRecordEvent` 窗口外完成 host 侧 `aclnnConfusionTransposeDGetWorkspaceSize`（tiling），仅统计设备侧 kernel 执行耗时（同时输出 `dev_us` 批量流水均值与 `single_dev_us` 单次独立启动中位数及 `tiling_us`）。由于隐藏 45 点的平台 `tbest` 不公开，总分仅用于同机 A/B 相对对比。
+- **计时说明**：
+  - 默认模式（`aclrtEvent`）：`npu_runner` 在 `aclrtRecordEvent` 窗口外完成 host 侧 `aclnnConfusionTransposeDGetWorkspaceSize`（tiling），仅统计设备侧 100 次流水执行耗时（`dev_us`）及单次独立启动耗时（`single_dev_us`）、tiling 耗时（`tiling_us`），全 50 点约 50s，方差极低，适合快速迭代优化。
+  - `--msprof` 模式：每批 5 点拉起 `msprof` 硬件采样，解析 `op_summary_*.csv` 中每个测点热身后的 `Task Duration(us)` 与 `aiv_time(us)`，与 cannjudge 平台硬件计时口径对齐。
+  - Case 14（0-D 标量 `()`）：CANN `libnnopbase` 的 `NnopbaseAddIntArrayAttr` 对空 `aclIntArray` 返回 `561103`，因此 `npu_runner` 对全空 0-D 标量自动升维为等价的 1-D `{1}`（`perm={0}, shape={1}`，字节内容完全一致）。
+  - 由于隐藏 45 点的平台 `tbest` 不公开，总分仅用于同机 A/B 相对对比。

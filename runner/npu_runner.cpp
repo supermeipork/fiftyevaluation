@@ -205,13 +205,28 @@ struct WorkspacePool {
 };
 
 void run_one_case(const CaseSpec& c, aclrtStream stream, aclrtEvent ev_start, aclrtEvent ev_end,
-                  int warmup, int iters, int rounds) {
+                  int warmup, int iters, int rounds, bool msprof_mode) {
     aclDataType dt = parse_dtype(c.dtype);
     std::vector<char> host_x = read_bin(c.case_dir + "/input/x.bin", c.x_bytes);
-    DeviceTensor tx(c.x_shape, dt, c.x_bytes, &host_x);
-    DeviceTensor ty(c.y_shape, dt, c.y_bytes, nullptr);
-    IntArrayGuard attr_perm(c.perm);
-    IntArrayGuard attr_shape(c.shape);
+
+    // CANN libnnopbase NnopbaseAddIntArrayAttr rejects empty aclIntArray (size==0) with ACL error 561103.
+    // For 0-D scalar cases (e.g. case 14: x=(), y=(), perm=[], shape=[]), promote to 1-D {1} with
+    // perm={0}, shape={1} (identical 1-element memory layout and copy semantics).
+    std::vector<int64_t> eff_x_shape = c.x_shape;
+    std::vector<int64_t> eff_y_shape = c.y_shape;
+    std::vector<int64_t> eff_perm = c.perm;
+    std::vector<int64_t> eff_shape = c.shape;
+    if (eff_perm.empty() && eff_shape.empty() && eff_x_shape.empty() && eff_y_shape.empty()) {
+        eff_x_shape = {1};
+        eff_y_shape = {1};
+        eff_perm = {0};
+        eff_shape = {1};
+    }
+
+    DeviceTensor tx(eff_x_shape, dt, c.x_bytes, &host_x);
+    DeviceTensor ty(eff_y_shape, dt, c.y_bytes, nullptr);
+    IntArrayGuard attr_perm(eff_perm);
+    IntArrayGuard attr_shape(eff_shape);
     WorkspacePool ws_pool;
 
     // 1. Correctness pass
@@ -233,87 +248,138 @@ void run_one_case(const CaseSpec& c, aclrtStream stream, aclrtEvent ev_start, ac
     }
     write_bin(c.case_dir + "/output/y.bin", host_y);
 
-    // 2. Warmup passes (stabilize NPU clock/icache/pipeline)
-    for (int w = 0; w < warmup; ++w) {
-        uint64_t ws = 0;
-        aclOpExecutor* ex = nullptr;
-        check_acl(aclnnConfusionTransposeDGetWorkspaceSize(
-                      tx.tensor, attr_perm.arr, attr_shape.arr, c.transpose_first,
-                      ty.tensor, &ws, &ex),
-                  "GetWorkspaceSize(warmup)");
-        ws_pool.ensure(ws);
-        check_acl(aclnnConfusionTransposeD(ws_pool.ptr, ws, ex, stream),
-                  "aclnnConfusionTransposeD(warmup)");
-    }
-    if (warmup > 0) {
-        check_acl(aclrtSynchronizeStream(stream), "aclrtSynchronizeStream(warmup)");
-    }
-
-    // 3. Timed rounds: host tiling is executed BEFORE ev_start; only device execution is timed!
+    // 2. Warmup + timing
     double best_dev_us = 0.0;
     double mean_dev_us = 0.0;
     double mean_tiling_us = 0.0;
     double single_dev_us = 0.0;
+    int launched_tasks = 1;  // correctness pass already launched 1 kernel task
 
-    if (iters > 0 && rounds > 0) {
-        best_dev_us = 1e30;
-        double sum_dev = 0.0;
-        double sum_tiling = 0.0;
-
-        // Also measure single-launch isolated device time (5 reps, median) for comparison
-        std::vector<double> single_samples;
-        single_samples.reserve(5);
-        for (int s = 0; s < 5; ++s) {
+    if (msprof_mode) {
+        // Exact cannjudge-style synced launches for msprof op_summary_*.csv parsing:
+        // total tasks per case = 1 (correctness) + warmup + iters
+        for (int w = 0; w < warmup; ++w) {
             uint64_t ws = 0;
             aclOpExecutor* ex = nullptr;
             check_acl(aclnnConfusionTransposeDGetWorkspaceSize(
                           tx.tensor, attr_perm.arr, attr_shape.arr, c.transpose_first,
                           ty.tensor, &ws, &ex),
-                      "GetWorkspaceSize(single)");
+                      "GetWorkspaceSize(msprof_warmup)");
             ws_pool.ensure(ws);
-            check_acl(aclrtRecordEvent(ev_start, stream), "aclrtRecordEvent(s_start)");
             check_acl(aclnnConfusionTransposeD(ws_pool.ptr, ws, ex, stream),
-                      "aclnnConfusionTransposeD(single)");
-            check_acl(aclrtRecordEvent(ev_end, stream), "aclrtRecordEvent(s_end)");
-            check_acl(aclrtSynchronizeStream(stream), "aclrtSynchronizeStream(single)");
-            float ms = 0.0f;
-            check_acl(aclrtEventElapsedTime(&ms, ev_start, ev_end), "aclrtEventElapsedTime(single)");
-            single_samples.push_back(static_cast<double>(ms) * 1000.0);
+                      "aclnnConfusionTransposeD(msprof_warmup)");
+            check_acl(aclrtSynchronizeStream(stream), "aclrtSynchronizeStream(msprof_warmup)");
+            launched_tasks++;
         }
-        std::sort(single_samples.begin(), single_samples.end());
-        single_dev_us = single_samples[single_samples.size() / 2];
-
-        for (int r = 0; r < rounds; ++r) {
-            std::vector<aclOpExecutor*> execs(iters, nullptr);
-            std::vector<uint64_t> wss(iters, 0);
-
+        double sum_tiling = 0.0;
+        double sum_ev = 0.0;
+        for (int i = 0; i < iters; ++i) {
+            uint64_t ws = 0;
+            aclOpExecutor* ex = nullptr;
             auto t0 = std::chrono::steady_clock::now();
-            for (int i = 0; i < iters; ++i) {
+            check_acl(aclnnConfusionTransposeDGetWorkspaceSize(
+                          tx.tensor, attr_perm.arr, attr_shape.arr, c.transpose_first,
+                          ty.tensor, &ws, &ex),
+                      "GetWorkspaceSize(msprof_iter)");
+            auto t1 = std::chrono::steady_clock::now();
+            sum_tiling += std::chrono::duration<double, std::micro>(t1 - t0).count();
+            ws_pool.ensure(ws);
+            check_acl(aclrtRecordEvent(ev_start, stream), "aclrtRecordEvent(msprof_start)");
+            check_acl(aclnnConfusionTransposeD(ws_pool.ptr, ws, ex, stream),
+                      "aclnnConfusionTransposeD(msprof_iter)");
+            check_acl(aclrtRecordEvent(ev_end, stream), "aclrtRecordEvent(msprof_end)");
+            check_acl(aclrtSynchronizeStream(stream), "aclrtSynchronizeStream(msprof_iter)");
+            float ms = 0.0f;
+            check_acl(aclrtEventElapsedTime(&ms, ev_start, ev_end), "aclrtEventElapsedTime(msprof)");
+            sum_ev += static_cast<double>(ms) * 1000.0;
+            launched_tasks++;
+        }
+        if (iters > 0) {
+            single_dev_us = sum_ev / iters;
+            best_dev_us = single_dev_us;
+            mean_dev_us = single_dev_us;
+            mean_tiling_us = sum_tiling / iters;
+        }
+    } else {
+        for (int w = 0; w < warmup; ++w) {
+            uint64_t ws = 0;
+            aclOpExecutor* ex = nullptr;
+            check_acl(aclnnConfusionTransposeDGetWorkspaceSize(
+                          tx.tensor, attr_perm.arr, attr_shape.arr, c.transpose_first,
+                          ty.tensor, &ws, &ex),
+                      "GetWorkspaceSize(warmup)");
+            ws_pool.ensure(ws);
+            check_acl(aclnnConfusionTransposeD(ws_pool.ptr, ws, ex, stream),
+                      "aclnnConfusionTransposeD(warmup)");
+            launched_tasks++;
+        }
+        if (warmup > 0) {
+            check_acl(aclrtSynchronizeStream(stream), "aclrtSynchronizeStream(warmup)");
+        }
+
+        // 3. Timed rounds: host tiling is executed BEFORE ev_start; only device execution is timed!
+        if (iters > 0 && rounds > 0) {
+            best_dev_us = 1e30;
+            double sum_dev = 0.0;
+            double sum_tiling = 0.0;
+
+            // Also measure single-launch isolated device time (5 reps, median) for comparison
+            std::vector<double> single_samples;
+            single_samples.reserve(5);
+            for (int s = 0; s < 5; ++s) {
+                uint64_t ws = 0;
+                aclOpExecutor* ex = nullptr;
                 check_acl(aclnnConfusionTransposeDGetWorkspaceSize(
                               tx.tensor, attr_perm.arr, attr_shape.arr, c.transpose_first,
-                              ty.tensor, &wss[i], &execs[i]),
-                          "GetWorkspaceSize(bench)");
-                ws_pool.ensure(wss[i]);
+                              ty.tensor, &ws, &ex),
+                          "GetWorkspaceSize(single)");
+                ws_pool.ensure(ws);
+                check_acl(aclrtRecordEvent(ev_start, stream), "aclrtRecordEvent(s_start)");
+                check_acl(aclnnConfusionTransposeD(ws_pool.ptr, ws, ex, stream),
+                          "aclnnConfusionTransposeD(single)");
+                check_acl(aclrtRecordEvent(ev_end, stream), "aclrtRecordEvent(s_end)");
+                check_acl(aclrtSynchronizeStream(stream), "aclrtSynchronizeStream(single)");
+                float ms = 0.0f;
+                check_acl(aclrtEventElapsedTime(&ms, ev_start, ev_end), "aclrtEventElapsedTime(single)");
+                single_samples.push_back(static_cast<double>(ms) * 1000.0);
+                launched_tasks++;
             }
-            auto t1 = std::chrono::steady_clock::now();
-            sum_tiling += std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
+            std::sort(single_samples.begin(), single_samples.end());
+            single_dev_us = single_samples[single_samples.size() / 2];
 
-            check_acl(aclrtRecordEvent(ev_start, stream), "aclrtRecordEvent(start)");
-            for (int i = 0; i < iters; ++i) {
-                check_acl(aclnnConfusionTransposeD(ws_pool.ptr, wss[i], execs[i], stream),
-                          "aclnnConfusionTransposeD(bench)");
+            for (int r = 0; r < rounds; ++r) {
+                std::vector<aclOpExecutor*> execs(iters, nullptr);
+                std::vector<uint64_t> wss(iters, 0);
+
+                auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < iters; ++i) {
+                    check_acl(aclnnConfusionTransposeDGetWorkspaceSize(
+                                  tx.tensor, attr_perm.arr, attr_shape.arr, c.transpose_first,
+                                  ty.tensor, &wss[i], &execs[i]),
+                              "GetWorkspaceSize(bench)");
+                    ws_pool.ensure(wss[i]);
+                }
+                auto t1 = std::chrono::steady_clock::now();
+                sum_tiling += std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
+
+                check_acl(aclrtRecordEvent(ev_start, stream), "aclrtRecordEvent(start)");
+                for (int i = 0; i < iters; ++i) {
+                    check_acl(aclnnConfusionTransposeD(ws_pool.ptr, wss[i], execs[i], stream),
+                              "aclnnConfusionTransposeD(bench)");
+                }
+                check_acl(aclrtRecordEvent(ev_end, stream), "aclrtRecordEvent(end)");
+                check_acl(aclrtSynchronizeStream(stream), "aclrtSynchronizeStream(bench)");
+                launched_tasks += iters;
+
+                float ms = 0.0f;
+                check_acl(aclrtEventElapsedTime(&ms, ev_start, ev_end), "aclrtEventElapsedTime(bench)");
+                double us = (static_cast<double>(ms) * 1000.0) / iters;
+                if (us < best_dev_us) best_dev_us = us;
+                sum_dev += us;
             }
-            check_acl(aclrtRecordEvent(ev_end, stream), "aclrtRecordEvent(end)");
-            check_acl(aclrtSynchronizeStream(stream), "aclrtSynchronizeStream(bench)");
-
-            float ms = 0.0f;
-            check_acl(aclrtEventElapsedTime(&ms, ev_start, ev_end), "aclrtEventElapsedTime(bench)");
-            double us = (static_cast<double>(ms) * 1000.0) / iters;
-            if (us < best_dev_us) best_dev_us = us;
-            sum_dev += us;
+            mean_dev_us = sum_dev / rounds;
+            mean_tiling_us = sum_tiling / rounds;
         }
-        mean_dev_us = sum_dev / rounds;
-        mean_tiling_us = sum_tiling / rounds;
     }
 
     std::cout << "CASE_RESULT "
@@ -324,6 +390,7 @@ void run_one_case(const CaseSpec& c, aclrtStream stream, aclrtEvent ev_start, ac
               << ",\"single_dev_us\":" << std::fixed << std::setprecision(4) << single_dev_us
               << ",\"tiling_us\":" << std::fixed << std::setprecision(4) << mean_tiling_us
               << ",\"workspace_bytes\":" << ws_size
+              << ",\"launched_tasks\":" << launched_tasks
               << "}" << std::endl;
 }
 
@@ -331,7 +398,7 @@ void run_one_case(const CaseSpec& c, aclrtStream stream, aclrtEvent ev_start, ac
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::cerr << "Usage: npu_runner <manifest.tsv> [device_id=0] [warmup=20] [iters=100] [rounds=3]\n";
+        std::cerr << "Usage: npu_runner <manifest.tsv> [device_id=0] [warmup=20] [iters=100] [rounds=3] [mode=event|msprof]\n";
         return 1;
     }
     std::string manifest_path = argv[1];
@@ -339,6 +406,7 @@ int main(int argc, char** argv) {
     int warmup = argc > 3 ? std::stoi(argv[3]) : 20;
     int iters = argc > 4 ? std::stoi(argv[4]) : 100;
     int rounds = argc > 5 ? std::stoi(argv[5]) : 3;
+    bool msprof_mode = (argc > 6 && std::string(argv[6]) == "msprof");
 
     bool acl_inited = false;
     bool dev_set = false;
@@ -359,7 +427,7 @@ int main(int argc, char** argv) {
         int failures = 0;
         for (const auto& c : specs) {
             try {
-                run_one_case(c, stream, ev_start, ev_end, warmup, iters, rounds);
+                run_one_case(c, stream, ev_start, ev_end, warmup, iters, rounds, msprof_mode);
             } catch (const std::exception& e) {
                 failures++;
                 std::cout << "CASE_RESULT "

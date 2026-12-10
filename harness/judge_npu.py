@@ -19,8 +19,11 @@
   python3 harness/judge_npu.py --out-json reports/r.json
 """
 import argparse
+import csv
+import glob
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -165,7 +168,35 @@ def verify_case_output(case_dir, c):
     return "Wrong Answer", ratio, max_diff, f"precision_ratio={ratio:.4f} ({n_bad}/{a.size}, max={max_diff:.2e})"
 
 
-def run_batch(runner_bin, batch_cases, cases_dir, env, device_id, warmup, iters, rounds):
+def parse_msprof_summary(prof_dir, batch_cases, parsed, msprof_iters):
+    csvs = sorted(glob.glob(os.path.join(prof_dir, "PROF_*", "mindstudio_profiler_output", "op_summary_*.csv")))
+    if not csvs:
+        return
+    rows = []
+    with open(csvs[0], "r", encoding="utf-8", errors="replace") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            if row.get("OP Type") == "ConfusionTransposeD":
+                dur = float(row["Task Duration(us)"])
+                aiv = float(row.get("aiv_time(us)") or 0.0)
+                blk = int(float(row.get("Block Num") or 0))
+                rows.append((dur, aiv, blk))
+    cursor = 0
+    for c in batch_cases:
+        res = parsed.get(c["case"])
+        if not res or not res.get("ok"):
+            continue
+        n_tasks = int(res.get("launched_tasks", 0))
+        if cursor + n_tasks <= len(rows) and n_tasks >= msprof_iters and msprof_iters > 0:
+            slice_rows = rows[cursor:cursor + n_tasks]
+            measured = slice_rows[-msprof_iters:]
+            res["msprof_us"] = sum(x[0] for x in measured) / len(measured)
+            res["aiv_us"] = sum(x[1] for x in measured) / len(measured)
+            res["block_num"] = measured[-1][2]
+        cursor += n_tasks
+
+
+def run_batch(runner_bin, batch_cases, cases_dir, env, device_id, warmup, iters, rounds, use_msprof=False):
     for c in batch_cases:
         os.makedirs(os.path.join(cases_dir, str(c["case"]), "output"), exist_ok=True)
         out_file = os.path.join(cases_dir, str(c["case"]), "output", "y.bin")
@@ -191,17 +222,24 @@ def run_batch(runner_bin, batch_cases, cases_dir, env, device_id, warmup, iters,
             ]
             tf.write("\t".join(row) + "\n")
 
+    prof_dir = tempfile.mkdtemp(prefix="cj_msprof_") if use_msprof else None
     try:
-        cmd = [
-            runner_bin, manifest_path,
-            str(device_id), str(warmup), str(iters), str(rounds),
-        ]
+        if use_msprof:
+            app_cmd = f"{runner_bin} {manifest_path} {device_id} {warmup} {iters} 1 msprof"
+            cmd = ["msprof", f"--output={prof_dir}", f"--application={app_cmd}"]
+        else:
+            cmd = [
+                runner_bin, manifest_path,
+                str(device_id), str(warmup), str(iters), str(rounds), "event",
+            ]
         proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
         parsed = {}
         for line in proc.stdout.splitlines():
             if line.startswith("CASE_RESULT "):
                 obj = json.loads(line[len("CASE_RESULT "):])
                 parsed[int(obj["case"])] = obj
+        if use_msprof and prof_dir:
+            parse_msprof_summary(prof_dir, batch_cases, parsed, iters)
         if proc.returncode not in (0, 2) and not parsed:
             err = (proc.stderr or proc.stdout).strip()[-300:]
             for c in batch_cases:
@@ -210,6 +248,8 @@ def run_batch(runner_bin, batch_cases, cases_dir, env, device_id, warmup, iters,
     finally:
         if os.path.exists(manifest_path):
             os.remove(manifest_path)
+        if prof_dir and os.path.isdir(prof_dir):
+            shutil.rmtree(prof_dir, ignore_errors=True)
 
 
 def main():
@@ -222,17 +262,25 @@ def main():
     ap.add_argument("--jobs", "-j", type=int, default=8)
     ap.add_argument("--build", action="store_true", help="先编译算子工程和 NPU runner")
     ap.add_argument("--rebuild-runner", action="store_true", help="仅重编 NPU runner")
-    ap.add_argument("--warmup", type=int, default=20)
-    ap.add_argument("--iters", type=int, default=100)
+    ap.add_argument("--warmup", type=int, default=None)
+    ap.add_argument("--iters", type=int, default=None)
     ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--msprof", action="store_true",
+                    help="启用 CANN msprof 硬件采样（直接采集 AI Core Task Duration(us)，最贴近 cannjudge 平台）")
     ap.add_argument("--only", help="仅跑指定测点（逗号分隔），如 0,1,2,3,4")
     ap.add_argument("--tbest", help="50 个逗号分隔 tbest(µs) 或 JSON 文件路径")
     ap.add_argument("--fail-fast-batch", action="store_true",
                     help="批内某点失败后后续点标为 Skipped（模拟平台截断行为）")
-    ap.add_argument("--timing-metric", choices=("dev_us", "mean_dev_us", "single_dev_us"), default="dev_us",
-                    help="用于计分的耗时指标（默认 dev_us = 批量预建 executor 的最稳设备耗时）")
+    ap.add_argument("--timing-metric", choices=("auto", "msprof_us", "dev_us", "mean_dev_us", "single_dev_us"), default="auto",
+                    help="用于计分的耗时指标（auto: --msprof 用 msprof_us，否则用 dev_us）")
     ap.add_argument("--out-json", help="保存详细评测结果到 JSON")
     args = ap.parse_args()
+
+    if args.warmup is None:
+        args.warmup = 2 if args.msprof else 20
+    if args.iters is None:
+        args.iters = 3 if args.msprof else 100
+    metric = ("msprof_us" if args.msprof else "dev_us") if args.timing_metric == "auto" else args.timing_metric
 
     if args.build:
         build_operator(args.code_dir, args.jobs)
@@ -260,11 +308,15 @@ def main():
 
     only_set = set(int(x) for x in args.only.split(",")) if args.only else None
 
-    print(f"[RUN] Device={args.device}  warmup={args.warmup}  iters={args.iters}  rounds={args.rounds}  metric={args.timing_metric}")
+    mode_label = "msprof(TaskDuration)" if args.msprof else "aclrtEvent"
+    print(f"[RUN] Mode={mode_label}  Device={args.device}  warmup={args.warmup}  iters={args.iters}  rounds={args.rounds}  metric={metric}")
     if tbest_source != "custom":
         print("[!] 未提供隐藏 45 点 tbest：可见 5 点用平台实测值，隐藏点用可见均值占位（总分仅作相对参考）")
     print()
-    print(f"{'bat':>3} {'id':>3} {'vis':>3} {'dtype':<8} {'status':<13} {'dev(us)':>9} {'1x(us)':>9} {'tile(us)':>9}  detail")
+    if args.msprof:
+        print(f"{'bat':>3} {'id':>3} {'vis':>3} {'dtype':<8} {'status':<13} {'task(us)':>9} {'aiv(us)':>9} {'blk':>4}  detail")
+    else:
+        print(f"{'bat':>3} {'id':>3} {'vis':>3} {'dtype':<8} {'status':<13} {'dev(us)':>9} {'1x(us)':>9} {'tile(us)':>9}  detail")
     print("-" * 92)
 
     records = []
@@ -282,6 +334,7 @@ def main():
         batch_out = run_batch(
             runner_bin, batch, args.cases, env,
             args.device, args.warmup, args.iters, args.rounds,
+            use_msprof=args.msprof,
         )
 
         batch_failed = False
@@ -317,7 +370,9 @@ def main():
             st, ratio, max_diff, detail = verify_case_output(cdir, c)
             if st != "Pass":
                 batch_failed = True
-            t_metric = res.get(args.timing_metric)
+            t_metric = res.get(metric)
+            if t_metric is None:
+                t_metric = res.get("dev_us")
             rec = {
                 "batch": b, "case": cid, "visible": c["visible"], "dtype": c["dtype"],
                 "x_shape": c["x_shape"], "y_shape": c["y_shape"],
@@ -325,6 +380,9 @@ def main():
                 "elements": c["elements"],
                 "status": st,
                 "time_us": t_metric,
+                "msprof_us": res.get("msprof_us"),
+                "aiv_us": res.get("aiv_us"),
+                "block_num": res.get("block_num"),
                 "dev_us": res.get("dev_us"),
                 "mean_dev_us": res.get("mean_dev_us"),
                 "single_dev_us": res.get("single_dev_us"),
@@ -335,8 +393,15 @@ def main():
                 "detail": detail,
             }
             records.append(rec)
-            print(f"{b:>3} {cid:>3} {vis_tag:>3} {c['dtype']:<8} {st:<13} "
-                  f"{res['dev_us']:>9.3f} {res['single_dev_us']:>9.3f} {res['tiling_us']:>9.3f}  {detail}")
+            if args.msprof:
+                mp = f"{res['msprof_us']:.3f}" if res.get("msprof_us") is not None else "-"
+                av = f"{res['aiv_us']:.3f}" if res.get("aiv_us") is not None else "-"
+                bk = f"{res['block_num']}" if res.get("block_num") is not None else "-"
+                print(f"{b:>3} {cid:>3} {vis_tag:>3} {c['dtype']:<8} {st:<13} "
+                      f"{mp:>9} {av:>9} {bk:>4}  {detail}")
+            else:
+                print(f"{b:>3} {cid:>3} {vis_tag:>3} {c['dtype']:<8} {st:<13} "
+                      f"{res['dev_us']:>9.3f} {res['single_dev_us']:>9.3f} {res['tiling_us']:>9.3f}  {detail}")
 
     wall_s = time.perf_counter() - t_wall0
     passed = [r for r in records if r["status"] == "Pass"]
@@ -378,7 +443,8 @@ def main():
             "sum_dev_us": round(sum_all_us, 4),
             "geomean_dev_us": round(geomean_us, 4),
             "wall_seconds": round(wall_s, 3),
-            "timing_metric": args.timing_metric,
+            "timing_metric": metric,
+            "msprof_mode": args.msprof,
             "tbest_source": tbest_source,
             "warmup": args.warmup,
             "iters": args.iters,
