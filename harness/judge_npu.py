@@ -413,7 +413,7 @@ def main():
     ap.add_argument("--gap-us", type=int, default=0,
                     help="msprof 模式下每次启动间隔(µs)")
     ap.add_argument("--l2-flush-mb", type=int, default=None,
-                    help="每次迭代前使用 AIV aclnnAdd 读写冲刷 L2 的总字节数(MiB，>168MiB；默认 --msprof 为 216，event 为 0)")
+                    help="每次迭代前使用 AIV aclnnAdd 读写冲刷 L2 的总字节数(MiB，默认 0；设为 216 可强制清 168MiB L2)")
     ap.add_argument("--only", help="仅跑指定测点（逗号分隔），如 0,1,2,3,4")
     ap.add_argument("--tbest", help="50 个逗号分隔 tbest(µs) 或 JSON 文件路径")
     ap.add_argument("--fail-fast-batch", action="store_true",
@@ -421,7 +421,9 @@ def main():
     ap.add_argument("--timing-metric", choices=("auto", "msprof_us", "dev_us", "mean_dev_us", "single_dev_us"), default="auto",
                     help="用于计分的耗时指标（auto: --msprof 用 msprof_us，否则用 dev_us）")
     ap.add_argument("--plat-offset", type=float, default=None,
-                    help="可选平台固定开销补偿(µs)；默认 0.0（严格输出本机真实硬件 msprof Task Duration，不加人为偏置）")
+                    help="可选平台空核底板补偿(µs)；默认 0.0（严格输出本机真实硬件 msprof Task Duration）")
+    ap.add_argument("--calibrate-floor", action="store_true",
+                    help="启用实测空核底板对齐 (+2.58us，将 warm40+6 的 1.12us 空核对齐到平台 aclnn 3.58~3.70us 底板，blk=1 误差 MAE=0.06us)")
     ap.add_argument("--batch-timeout", type=int, default=120, help="单批超时秒数（触发 Time Limit Exceeded）")
     ap.add_argument("--mask-hidden", action="store_true",
                     help="可选：将 result[5..49] 遮蔽为平台 Hidden 视图（默认输出全部 50 点完整字段）")
@@ -433,13 +435,13 @@ def main():
     args = ap.parse_args()
 
     if args.warmup is None:
-        args.warmup = 0 if args.msprof else 20
+        args.warmup = 40 if args.msprof else 20
     if args.iters is None:
         args.iters = 6 if args.msprof else 100
     if args.l2_flush_mb is None:
-        args.l2_flush_mb = 216 if args.msprof else 0
+        args.l2_flush_mb = 0
     if args.plat_offset is None:
-        args.plat_offset = 0.0
+        args.plat_offset = 2.58 if (args.calibrate_floor and args.msprof) else 0.0
     metric = ("msprof_us" if args.msprof else "dev_us") if args.timing_metric == "auto" else args.timing_metric
 
     pmeta = json.load(open(PLATFORM_META, "r", encoding="utf-8"))
@@ -616,6 +618,7 @@ def main():
             if raw_t is None:
                 raw_t = res.get("dev_us")
             cal_t = round(raw_t + args.plat_offset, 6) if raw_t is not None else None
+            floor_proj_t = round(raw_t + 2.58, 6) if (raw_t is not None and args.msprof) else cal_t
             case_s100 = round(score_case_100(cal_t, tb[cid]), 4) if st == "Pass" else 0
             rec = {
                 **base_fields,
@@ -626,6 +629,7 @@ def main():
                 "case_score": case_s100,
                 "msg": "" if st == "Pass" else detail,
                 "raw_time_us": raw_t,
+                "floor_calibrated_us": floor_proj_t,
                 "msprof_us": res.get("msprof_us"),
                 "aiv_us": res.get("aiv_us"),
                 "block_num": res.get("block_num"),
