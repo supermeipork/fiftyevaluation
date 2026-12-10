@@ -1,0 +1,21 @@
+# Build artifacts
+code/build/
+code/build_out/
+code/examples/build/
+code/samples/build/
+code/tests/ut/build/
+runner/build/
+
+# Generated 50-case datasets & reports
+cases/
+reports/
+*.bin
+*.run
+*.o
+*.so
+
+# Python / OS / Editor
+__pycache__/
+*.pyc
+.DS_Store
+*.log
