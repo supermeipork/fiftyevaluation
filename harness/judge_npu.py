@@ -223,14 +223,15 @@ def run_batch(runner_bin, batch_cases, cases_dir, env, device_id, warmup, iters,
             tf.write("\t".join(row) + "\n")
 
     prof_dir = tempfile.mkdtemp(prefix="cj_msprof_") if use_msprof else None
+    cases_csv = ",".join(str(c["case"]) for c in batch_cases)
     try:
         if use_msprof:
-            app_cmd = f"{runner_bin} {manifest_path} {device_id} {warmup} {iters} 1 msprof"
+            app_cmd = f"{runner_bin} {manifest_path} {device_id} {warmup} {iters} 1 msprof {cases_csv}"
             cmd = ["msprof", f"--output={prof_dir}", f"--application={app_cmd}"]
         else:
             cmd = [
                 runner_bin, manifest_path,
-                str(device_id), str(warmup), str(iters), str(rounds), "event",
+                str(device_id), str(warmup), str(iters), str(rounds), "event", cases_csv,
             ]
         proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
         parsed = {}
