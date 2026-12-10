@@ -1,0 +1,489 @@
+{
+  "problem_id": "6ad9878b3ff2fef7e8fe31c1",
+  "judge_revision": 0,
+  "score_mode": 1,
+  "iterations": 5,
+  "cann_version": "9.1.0",
+  "total_testcase_count": 50,
+  "problem": {
+    "_id": "6ad9878b3ff2fef7e8fe31c1",
+    "ID": 2323,
+    "name": "confusiontransposed",
+    "title": "ConfusionTransposeD",
+    "contest_id": "6a9e2d04bf41025d60f21804",
+    "start_time": "2026-11-01T16:00:00.000Z",
+    "end_time": "2026-12-28T15:59:00.000Z"
+  },
+  "contest": {
+    "_id": "6a9e2d04bf41025d60f21804",
+    "name": "ictcompetition",
+    "title": "第十一届华为ICT大赛｜昇腾AI算子开发赛道（决赛）",
+    "group_id": "69c8ffcea2bcbfa3591f481e",
+    "ongoing": true
+  },
+  "group": {
+    "_id": "69c8ffcea2bcbfa3591f481e",
+    "name": "public",
+    "title": "公共小组",
+    "is_public": true
+  },
+  "visible_tbest_us": [
+    3.5433333333333334,
+    3.276666666666667,
+    3.3133333333333335,
+    3.3233333333333333,
+    3.2801666666666667
+  ],
+  "testcases": [
+    {
+      "case": 0,
+      "testcase_id": "6ad9878b3ff2fef7e8fe31c6",
+      "ID": 19112,
+      "type": "default",
+      "baseline": null,
+      "visible": true,
+      "tbest": 3.5433333333333334
+    },
+    {
+      "case": 1,
+      "testcase_id": "6ad9878b3ff2fef7e8fe31ca",
+      "ID": 19113,
+      "type": "default",
+      "baseline": null,
+      "visible": true,
+      "tbest": 3.276666666666667
+    },
+    {
+      "case": 2,
+      "testcase_id": "6ad9878b3ff2fef7e8fe31ce",
+      "ID": 19114,
+      "type": "default",
+      "baseline": null,
+      "visible": true,
+      "tbest": 3.3133333333333335
+    },
+    {
+      "case": 3,
+      "testcase_id": "6ad9878b3ff2fef7e8fe31d2",
+      "ID": 19115,
+      "type": "default",
+      "baseline": null,
+      "visible": true,
+      "tbest": 3.3233333333333333
+    },
+    {
+      "case": 4,
+      "testcase_id": "6ad9878b3ff2fef7e8fe31d6",
+      "ID": 19116,
+      "type": "default",
+      "baseline": null,
+      "visible": true,
+      "tbest": 3.2801666666666667
+    },
+    {
+      "case": 5,
+      "testcase_id": "6ad9878b3ff2fef7e8fe31da",
+      "ID": 19117,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 6,
+      "testcase_id": "6ad9878b3ff2fef7e8fe31de",
+      "ID": 19118,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 7,
+      "testcase_id": "6ad9878b3ff2fef7e8fe31e2",
+      "ID": 19119,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 8,
+      "testcase_id": "6ad9878b3ff2fef7e8fe31e6",
+      "ID": 19120,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 9,
+      "testcase_id": "6ad9878b3ff2fef7e8fe31ea",
+      "ID": 19121,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 10,
+      "testcase_id": "6ad9878b3ff2fef7e8fe31ee",
+      "ID": 19122,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 11,
+      "testcase_id": "6ad9878b3ff2fef7e8fe31f2",
+      "ID": 19123,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 12,
+      "testcase_id": "6ad9878b3ff2fef7e8fe31f6",
+      "ID": 19124,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 13,
+      "testcase_id": "6ad9878b3ff2fef7e8fe31fa",
+      "ID": 19125,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 14,
+      "testcase_id": "6ad9878b3ff2fef7e8fe31fe",
+      "ID": 19126,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 15,
+      "testcase_id": "6ad9878b3ff2fef7e8fe3202",
+      "ID": 19127,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 16,
+      "testcase_id": "6ad9878b3ff2fef7e8fe3206",
+      "ID": 19128,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 17,
+      "testcase_id": "6ad9878b3ff2fef7e8fe320a",
+      "ID": 19129,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 18,
+      "testcase_id": "6ad9878b3ff2fef7e8fe320e",
+      "ID": 19130,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 19,
+      "testcase_id": "6ad9878b3ff2fef7e8fe3212",
+      "ID": 19131,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 20,
+      "testcase_id": "6ad9878b3ff2fef7e8fe3216",
+      "ID": 19132,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 21,
+      "testcase_id": "6ad9878b3ff2fef7e8fe321a",
+      "ID": 19133,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 22,
+      "testcase_id": "6ad9878b3ff2fef7e8fe321e",
+      "ID": 19134,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 23,
+      "testcase_id": "6ad9878b3ff2fef7e8fe3222",
+      "ID": 19135,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 24,
+      "testcase_id": "6ad9878b3ff2fef7e8fe3226",
+      "ID": 19136,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 25,
+      "testcase_id": "6ad9878b3ff2fef7e8fe322a",
+      "ID": 19137,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 26,
+      "testcase_id": "6ad9878b3ff2fef7e8fe322e",
+      "ID": 19138,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 27,
+      "testcase_id": "6ad9878b3ff2fef7e8fe3232",
+      "ID": 19139,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 28,
+      "testcase_id": "6ad9878b3ff2fef7e8fe3236",
+      "ID": 19140,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 29,
+      "testcase_id": "6ad9878b3ff2fef7e8fe323a",
+      "ID": 19141,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 30,
+      "testcase_id": "6ad9878b3ff2fef7e8fe323e",
+      "ID": 19142,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 31,
+      "testcase_id": "6ad9878b3ff2fef7e8fe3242",
+      "ID": 19143,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 32,
+      "testcase_id": "6ad9878b3ff2fef7e8fe3246",
+      "ID": 19144,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 33,
+      "testcase_id": "6ad9878b3ff2fef7e8fe324a",
+      "ID": 19145,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 34,
+      "testcase_id": "6ad9878b3ff2fef7e8fe324e",
+      "ID": 19146,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 35,
+      "testcase_id": "6ad9878b3ff2fef7e8fe3252",
+      "ID": 19147,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 36,
+      "testcase_id": "6ad9878b3ff2fef7e8fe3256",
+      "ID": 19148,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 37,
+      "testcase_id": "6ad9878b3ff2fef7e8fe325a",
+      "ID": 19149,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 38,
+      "testcase_id": "6ad9878b3ff2fef7e8fe3261",
+      "ID": 19150,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 39,
+      "testcase_id": "6ad9878b3ff2fef7e8fe3268",
+      "ID": 19151,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 40,
+      "testcase_id": "6ad9878c3ff2fef7e8fe3273",
+      "ID": 19152,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 41,
+      "testcase_id": "6ad9878c3ff2fef7e8fe3278",
+      "ID": 19153,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 42,
+      "testcase_id": "6ad9878c3ff2fef7e8fe327c",
+      "ID": 19154,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 43,
+      "testcase_id": "6ad9878c3ff2fef7e8fe3280",
+      "ID": 19155,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 44,
+      "testcase_id": "6ad9878c3ff2fef7e8fe3284",
+      "ID": 19156,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 45,
+      "testcase_id": "6ad9878c3ff2fef7e8fe3288",
+      "ID": 19157,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 46,
+      "testcase_id": "6ad9878c3ff2fef7e8fe328c",
+      "ID": 19158,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 47,
+      "testcase_id": "6ad9878c3ff2fef7e8fe3290",
+      "ID": 19159,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 48,
+      "testcase_id": "6ad9878c3ff2fef7e8fe3294",
+      "ID": 19160,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    },
+    {
+      "case": 49,
+      "testcase_id": "6ad9878c3ff2fef7e8fe3298",
+      "ID": 19161,
+      "type": "default",
+      "baseline": null,
+      "visible": false,
+      "tbest": null
+    }
+  ]
+}

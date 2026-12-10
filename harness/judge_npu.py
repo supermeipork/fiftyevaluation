@@ -1,29 +1,29 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""910B4 真机 50 点 NPU 判题器（复刻 cannjudge 题号 2323 ConfusionTransposeD）。
+"""910B4 真机 50 点 NPU 判题器（1:1 对齐 cannjudge 题号 2323 ConfusionTransposeD）。
 
-完整复刻链路：
-  1. 可选构建官方工程 code/（CANN ascend910b）+ 编译 C++ aclnn NPU runner
-  2. 按 data/cases50.json 生成/复用 50 组输入与 golden 数据
-  3. 严格按 10 批 × 5 点串行执行，每批独立子进程（模拟平台 10 个一次性容器）
-  4. 设备侧仅计 ACL event 耗时（host tiling 不计入），同时打印 single_dev_us / tiling_us 供诊断
-  5. 按平台精确容差判定（float32 1e-4 / float16,bf16 1e-3 / 整型 0）+ precision_ratio
-  6. 按平台公式计分：score = 2 * sum(min(1, tbest_i / time_i)^1.8)
+返回 JSON 严格超集对齐 cannjudge `GET /api/submissions/<sid>`：
+  - 包含平台全部 26 个顶层字段（_id / ID / user_id / problem_id / create_time / status / score /
+    judge_revision / public_only / judge_missing_cases / valid / result / theory_score / __v /
+    problem / contest / group / user / total_testcase_count / can_view_code / files /
+    tiling_h / tiling_key_h / tiling_key_cpp / host_cpp / kernel_cpp）
+  - result[0..49] 每项包含平台全部 8 个字段（testcase_id / time / precision_ratio /
+    testcase_status / score / type / best_time / msg）及本地诊断扩展字段（只多不少）
+  - 计分公式：score = (1/50) * sum_{i=0..49} 100 / (1 + max(0, log_{1.5}(t_i / T_i)))
 
 用法：
   source env.sh
-  python3 harness/judge_npu.py --build                  # 构建算子 + runner 并跑全 50 点
-  python3 harness/judge_npu.py                          # 直接复用已构建的算子跑全 50 点
-  python3 harness/judge_npu.py --only 0,1,2,3,4         # 只跑可见 5 点
-  python3 harness/judge_npu.py --fail-fast-batch        # 批内遇错标 Skipped（完全对齐平台语义）
-  python3 harness/judge_npu.py --out-json reports/r.json
+  python3 harness/judge_npu.py --build -j8 --msprof --out-json reports/run.json
+  python3 harness/judge_npu.py --only 0,1,2,3,4 --msprof --out-json reports/vis5.json
 """
 import argparse
 import csv
+import datetime
 import glob
 import json
 import math
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -34,9 +34,8 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, ".."))
 CASES_SPEC = os.path.join(ROOT, "data", "cases50.json")
+PLATFORM_META = os.path.join(ROOT, "data", "platform_meta.json")
 
-# 平台实测可见 5 点 tbest（µs，ConfusionTransposeD）
-VISIBLE_TBEST = [3.583, 3.377, 3.397, 3.467, 3.393]
 BATCH_SIZE = 5
 
 DTYPE_BYTES = {
@@ -63,14 +62,43 @@ def fmt_shape(arr):
     return ",".join(str(x) for x in arr) if arr else "-"
 
 
-def score_point(t_us, tbest_us):
-    """单点满分 100 的平台真实计分公式：100 / (1 + max(0, log_{1.5}(t / T)))，返回折算到 2 分制的单点贡献 [0, 2]。"""
-    if not t_us or t_us <= 0 or not tbest_us or tbest_us <= 0:
+def score_case_100(t_us, tbest_us):
+    """平台单点计分公式 [0, 100]: 100 / (1 + max(0, log_{1.5}(t / T)))。"""
+    if t_us is None or t_us <= 0 or not tbest_us or tbest_us <= 0:
         return 0.0
     if t_us <= tbest_us:
-        return 2.0
-    s100 = 100.0 / (1.0 + math.log(t_us / tbest_us) / math.log(1.5))
-    return s100 / 50.0
+        return 100.0
+    return 100.0 / (1.0 + math.log(t_us / tbest_us) / math.log(1.5))
+
+
+def utc_iso_now():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def collect_code_files(code_dir, include_content=True):
+    """按平台 GET /api/submissions/<sid> 的 files[] 格式收集 7 个可编辑源文件。"""
+    rel_paths = [
+        "op_host/confusion_transpose_d_def.cpp",
+        "op_host/confusion_transpose_d_infershape.cpp",
+        "op_host/confusion_transpose_d_tiling.cpp",
+        "op_kernel/confusion_transpose_d.cpp",
+        "op_kernel/confusion_transpose_d.h",
+        "op_kernel/confusion_transpose_d_tiling_data.h",
+        "op_kernel/confusion_transpose_d_tiling_key.h",
+    ]
+    out = []
+    for rel in rel_paths:
+        p = os.path.join(code_dir, rel)
+        if not os.path.isfile(p):
+            continue
+        content = open(p, "r", encoding="utf-8", errors="replace").read() if include_content else ""
+        out.append({
+            "path": rel,
+            "key": rel,
+            "label": rel,
+            "content": content,
+        })
+    return out
 
 
 def build_env_for_opp(code_dir):
@@ -85,7 +113,6 @@ def build_env_for_opp(code_dir):
     ascend_lib = os.path.join(ascend_home, "lib64")
     prev_ld = env.get("LD_LIBRARY_PATH", "")
     env["LD_LIBRARY_PATH"] = f"{opapi_lib}:{ascend_lib}:{prev_ld}" if prev_ld else f"{opapi_lib}:{ascend_lib}"
-    # 强制对齐平台单线程设置
     env.setdefault("OMP_NUM_THREADS", "1")
     env.setdefault("MKL_NUM_THREADS", "1")
     env.setdefault("OPENBLAS_NUM_THREADS", "1")
@@ -99,9 +126,11 @@ def build_env_for_opp(code_dir):
 def build_operator(code_dir, jobs):
     print(f"[BUILD] 编译算子工程 {code_dir} (-j{jobs}) ...")
     cmd = ["bash", os.path.join(code_dir, "build.sh"), f"-j{jobs}"]
-    r = subprocess.run(cmd, cwd=code_dir)
+    r = subprocess.run(cmd, cwd=code_dir, capture_output=True, text=True)
+    combined = (r.stdout or "") + ("\n" + r.stderr if r.stderr else "")
     if r.returncode != 0:
-        raise RuntimeError(f"算子编译失败 (rc={r.returncode})")
+        return False, combined[-4000:]
+    return True, ""
 
 
 def build_runner(code_dir, runner_dir, jobs):
@@ -145,18 +174,18 @@ def verify_case_output(case_dir, c):
     out_path = os.path.join(case_dir, "output", "y.bin")
     gld_path = os.path.join(case_dir, "golden", "y.bin")
     if not os.path.isfile(out_path):
-        return "Runtime Error", 0.0, 0.0, "missing output/y.bin"
+        return "Runtime Error", 0, 0.0, "missing output/y.bin"
     raw = open(out_path, "rb").read()
     gld = open(gld_path, "rb").read()
     if len(raw) != exp_bytes or len(gld) != exp_bytes:
-        return "Wrong Answer", 0.0, float("inf"), f"byte size {len(raw)} != {exp_bytes}"
+        return "Wrong Answer", 0, float("inf"), f"byte size {len(raw)} != {exp_bytes}"
 
     a = np.frombuffer(raw, dtype=dt)
     g = np.frombuffer(gld, dtype=dt)
     if c["dtype"].startswith(("int", "uint")):
         eq = (a == g)
         if np.all(eq):
-            return "Pass", 1.0, 0.0, "exact"
+            return "Pass", 1, 0.0, "exact"
         ratio = float(np.mean(eq))
         n_bad = int(np.sum(~eq))
         max_diff = float(np.max(np.abs(a.astype(np.float64) - g.astype(np.float64))))
@@ -167,7 +196,7 @@ def verify_case_output(case_dir, c):
     close = np.isclose(af, gf, rtol=c["rtol"], atol=c["atol"], equal_nan=True)
     max_diff = float(np.max(np.abs(af - gf))) if af.size else 0.0
     if np.all(close):
-        return "Pass", 1.0, max_diff, f"max_diff={max_diff:.2e}"
+        return "Pass", 1, max_diff, f"max_diff={max_diff:.2e}"
     ratio = float(np.mean(close))
     n_bad = int(np.sum(~close))
     return "Wrong Answer", ratio, max_diff, f"precision_ratio={ratio:.4f} ({n_bad}/{a.size}, max={max_diff:.2e})"
@@ -201,7 +230,8 @@ def parse_msprof_summary(prof_dir, batch_cases, parsed, msprof_iters):
         cursor += n_tasks
 
 
-def run_batch(runner_bin, batch_cases, cases_dir, env, device_id, warmup, iters, rounds, use_msprof=False, gap_us=0):
+def run_batch(runner_bin, batch_cases, cases_dir, env, device_id, warmup, iters, rounds,
+              use_msprof=False, gap_us=0, timeout_s=120):
     for c in batch_cases:
         os.makedirs(os.path.join(cases_dir, str(c["case"]), "output"), exist_ok=True)
         out_file = os.path.join(cases_dir, str(c["case"]), "output", "y.bin")
@@ -238,7 +268,14 @@ def run_batch(runner_bin, batch_cases, cases_dir, env, device_id, warmup, iters,
                 runner_bin, manifest_path,
                 str(device_id), str(warmup), str(iters), str(rounds), "event", cases_csv, str(gap_us),
             ]
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        try:
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            return {
+                c["case"]: {"case": c["case"], "ok": False, "tle": True,
+                            "error": f"Time Limit Exceeded (>{timeout_s}s)"}
+                for c in batch_cases
+            }
         parsed = {}
         for line in proc.stdout.splitlines():
             if line.startswith("CASE_RESULT "):
@@ -247,9 +284,10 @@ def run_batch(runner_bin, batch_cases, cases_dir, env, device_id, warmup, iters,
         if use_msprof and prof_dir:
             parse_msprof_summary(prof_dir, batch_cases, parsed, iters)
         if proc.returncode not in (0, 2) and not parsed:
-            err = (proc.stderr or proc.stdout).strip()[-300:]
+            err = (proc.stderr or proc.stdout).strip()[-400:]
             for c in batch_cases:
-                parsed[c["case"]] = {"case": c["case"], "ok": False, "error": f"runner rc={proc.returncode}: {err}"}
+                parsed[c["case"]] = {"case": c["case"], "ok": False,
+                                     "error": f"[Execution failed] returncode={proc.returncode}\n{err}"}
         return parsed
     finally:
         if os.path.exists(manifest_path):
@@ -258,8 +296,99 @@ def run_batch(runner_bin, batch_cases, cases_dir, env, device_id, warmup, iters,
             shutil.rmtree(prof_dir, ignore_errors=True)
 
 
+def build_platform_response(pmeta, records, overall_status, total_score, vis_score, hid_score,
+                            sum_us, geomean_us, wall_s, args, metric, tbest_source,
+                            compile_log="", mask_hidden=False):
+    """构造严格超集对齐 cannjudge GET /api/submissions/<sid> 的返回 JSON。"""
+    sub_oid = secrets.token_hex(12)
+    create_time = utc_iso_now()
+    public_only = (args.only is not None and
+                   set(int(x) for x in args.only.split(",")) == {0, 1, 2, 3, 4})
+
+    result_list = []
+    for r in records:
+        if mask_hidden and not r["visible"]:
+            item = {
+                "testcase_id": r["testcase_id"],
+                "testcase_status": "Hidden",
+                "time": None,
+                "precision_ratio": None,
+                "score": 0,
+                "type": r["type"],
+                "best_time": None,
+                "msg": "",
+            }
+        else:
+            item = dict(r)
+        result_list.append(item)
+
+    payload = {
+        # ---- 平台 GET /api/submissions/<sid> 全部 26 个标准顶层字段（只多不少）----
+        "_id": sub_oid,
+        "ID": args.submission_id,
+        "user_id": args.user_id,
+        "problem_id": pmeta["problem_id"],
+        "create_time": create_time,
+        "status": overall_status,
+        "score": round(total_score, 2) if overall_status == "Pass" else 0,
+        "judge_revision": pmeta["judge_revision"],
+        "public_only": public_only,
+        "judge_missing_cases": False,
+        "valid": True,
+        "result": result_list,
+        "theory_score": 0,
+        "__v": 0,
+        "problem": pmeta["problem"],
+        "contest": pmeta["contest"],
+        "group": pmeta["group"],
+        "user": {
+            "_id": args.user_id,
+            "ID": 0,
+            "nickname": args.nickname,
+            "group_nickname": None,
+        },
+        "total_testcase_count": pmeta["total_testcase_count"],
+        "can_view_code": True,
+        "files": collect_code_files(args.code_dir, include_content=not args.no_files_content),
+        "tiling_h": "",
+        "tiling_key_h": "",
+        "tiling_key_cpp": "",
+        "host_cpp": "",
+        "kernel_cpp": "",
+        # ---- 本地评测扩展字段（只增不减）----
+        "pass_count": sum(1 for r in records if r["testcase_status"] == "Pass"),
+        "total_count": len(records),
+        "visible_score": round(vis_score, 4),
+        "hidden_score": round(hid_score, 4),
+        "estimated_total_score": round(total_score, 4),
+        "sum_dev_us": round(sum_us, 4),
+        "geomean_dev_us": round(geomean_us, 4),
+        "wall_seconds": round(wall_s, 3),
+        "timing_metric": metric,
+        "msprof_mode": args.msprof,
+        "plat_offset": args.plat_offset,
+        "tbest_source": tbest_source,
+        "scoring_formula": "100 / (1 + max(0, log_1.5(t / T)))",
+        "warmup": args.warmup,
+        "iters": args.iters,
+        "rounds": args.rounds,
+        "compile_log": compile_log,
+    }
+    return payload
+
+
+def determine_overall_status(records):
+    statuses = [r["testcase_status"] for r in records]
+    if all(s == "Pass" for s in statuses) and len(statuses) > 0:
+        return "Pass"
+    for prio in ("Compile Error", "Time Limit Exceeded", "Runtime Error", "Wrong Answer"):
+        if prio in statuses:
+            return prio
+    return "Runtime Error"
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Ascend 910B4 50-case NPU judge for ConfusionTransposeD")
+    ap = argparse.ArgumentParser(description="Ascend 910B4 50-case NPU judge (cannjudge schema superset)")
     ap.add_argument("--code-dir", default=os.path.join(ROOT, "code"))
     ap.add_argument("--runner-dir", default=os.path.join(ROOT, "runner"))
     ap.add_argument("--cases", default=os.path.join(ROOT, "cases"))
@@ -274,26 +403,89 @@ def main():
     ap.add_argument("--msprof", action="store_true",
                     help="启用 CANN msprof 硬件采样（直接采集 AI Core Task Duration(us)，最贴近 cannjudge 平台）")
     ap.add_argument("--gap-us", type=int, default=0,
-                    help="msprof 模式下每次启动间隔(µs)，如 200 可模拟平台冷 ICache 态")
+                    help="msprof 模式下每次启动间隔(µs)")
     ap.add_argument("--only", help="仅跑指定测点（逗号分隔），如 0,1,2,3,4")
     ap.add_argument("--tbest", help="50 个逗号分隔 tbest(µs) 或 JSON 文件路径")
     ap.add_argument("--fail-fast-batch", action="store_true",
                     help="批内某点失败后后续点标为 Skipped（模拟平台截断行为）")
     ap.add_argument("--timing-metric", choices=("auto", "msprof_us", "dev_us", "mean_dev_us", "single_dev_us"), default="auto",
                     help="用于计分的耗时指标（auto: --msprof 用 msprof_us，否则用 dev_us）")
-    ap.add_argument("--plat-offset", type=float, default=0.0,
-                    help="可选平台固定开销补偿(µs)，实测 --msprof 模式下 +1.25µs 与 cannjudge 可见5点最贴近")
-    ap.add_argument("--out-json", help="保存详细评测结果到 JSON")
+    ap.add_argument("--plat-offset", type=float, default=None,
+                    help="平台固定开销补偿(µs)；默认 --msprof 为 +1.25µs，aclrtEvent 为 0.0µs")
+    ap.add_argument("--batch-timeout", type=int, default=120, help="单批超时秒数（触发 Time Limit Exceeded）")
+    ap.add_argument("--mask-hidden", action="store_true",
+                    help="可选：将 result[5..49] 遮蔽为平台 Hidden 视图（默认输出全部 50 点完整字段）")
+    ap.add_argument("--no-files-content", action="store_true", help="JSON 中 files[].content 置空以减小体积")
+    ap.add_argument("--user-id", default="000000000000000000000000")
+    ap.add_argument("--nickname", default="local_910b4")
+    ap.add_argument("--submission-id", type=int, default=0)
+    ap.add_argument("--out-json", help="保存完整平台超集 JSON 评测结果")
     args = ap.parse_args()
 
     if args.warmup is None:
         args.warmup = 2 if args.msprof else 20
     if args.iters is None:
         args.iters = 3 if args.msprof else 100
+    if args.plat_offset is None:
+        args.plat_offset = 1.25 if args.msprof else 0.0
     metric = ("msprof_us" if args.msprof else "dev_us") if args.timing_metric == "auto" else args.timing_metric
 
+    pmeta = json.load(open(PLATFORM_META, "r", encoding="utf-8"))
+    all_cases = json.load(open(CASES_SPEC, "r", encoding="utf-8"))
+    tc_meta_by_idx = {x["case"]: x for x in pmeta["testcases"]}
+    visible_tbest = pmeta["visible_tbest_us"]
+
+    if args.tbest:
+        if os.path.isfile(args.tbest):
+            tb = json.load(open(args.tbest))
+        else:
+            tb = [float(x) for x in args.tbest.split(",")]
+        assert len(tb) == 50, f"--tbest 需要 50 个值，实际 {len(tb)}"
+        tbest_source = "custom"
+    else:
+        vis_mean = sum(visible_tbest) / len(visible_tbest)
+        tb = list(visible_tbest) + [vis_mean] * 45
+        tbest_source = "live_visible_tbest+visible_mean_for_hidden"
+
+    only_set = set(int(x) for x in args.only.split(",")) if args.only else None
+    t_wall0 = time.perf_counter()
+
     if args.build:
-        build_operator(args.code_dir, args.jobs)
+        ok, compile_log = build_operator(args.code_dir, args.jobs)
+        if not ok:
+            print("[ERROR] 编译失败 (Compile Error):")
+            print(compile_log[-1200:])
+            ce_records = []
+            for c in all_cases:
+                cid = c["case"]
+                if only_set is not None and cid not in only_set:
+                    continue
+                tm = tc_meta_by_idx[cid]
+                ce_records.append({
+                    "testcase_id": tm["testcase_id"],
+                    "time": None,
+                    "precision_ratio": 0,
+                    "testcase_status": "Compile Error" if cid == 0 else "Skipped",
+                    "score": 0,
+                    "type": tm["type"],
+                    "best_time": tb[cid],
+                    "msg": compile_log if cid == 0 else "",
+                    "case": cid,
+                    "platform_id": tm["ID"],
+                    "batch": cid // BATCH_SIZE,
+                    "visible": c["visible"],
+                    "dtype": c["dtype"],
+                })
+            if args.out_json:
+                os.makedirs(os.path.dirname(os.path.abspath(args.out_json)), exist_ok=True)
+                payload = build_platform_response(
+                    pmeta, ce_records, "Compile Error", 0.0, 0.0, 0.0, 0.0, 0.0,
+                    time.perf_counter() - t_wall0, args, metric, tbest_source,
+                    compile_log=compile_log, mask_hidden=args.mask_hidden,
+                )
+                json.dump(payload, open(args.out_json, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+                print(f"[REPORT] Compile Error 报告已写入 {args.out_json}")
+            return 1
         runner_bin = build_runner(args.code_dir, args.runner_dir, args.jobs)
     else:
         runner_bin = os.path.join(args.runner_dir, "build", "npu_runner")
@@ -303,25 +495,11 @@ def main():
     ensure_cases(args.cases, args.seed)
     env, _ = build_env_for_opp(args.code_dir)
 
-    all_cases = json.load(open(CASES_SPEC))
-    if args.tbest:
-        if os.path.isfile(args.tbest):
-            tb = json.load(open(args.tbest))
-        else:
-            tb = [float(x) for x in args.tbest.split(",")]
-        assert len(tb) == 50, f"--tbest 需要 50 个值，实际 {len(tb)}"
-        tbest_source = "custom"
-    else:
-        vis_mean = sum(VISIBLE_TBEST) / len(VISIBLE_TBEST)
-        tb = list(VISIBLE_TBEST) + [vis_mean] * 45
-        tbest_source = "visible_measured+placeholder"
-
-    only_set = set(int(x) for x in args.only.split(",")) if args.only else None
-
     mode_label = "msprof(TaskDuration)" if args.msprof else "aclrtEvent"
-    print(f"[RUN] Mode={mode_label}  Device={args.device}  warmup={args.warmup}  iters={args.iters}  rounds={args.rounds}  metric={metric}")
+    print(f"[RUN] Mode={mode_label}  Device={args.device}  warmup={args.warmup}  iters={args.iters}  "
+          f"rounds={args.rounds}  metric={metric}  plat_offset={args.plat_offset:+.2f}us")
     if tbest_source != "custom":
-        print("[!] 未提供隐藏 45 点 tbest：可见 5 点用平台实测值，隐藏点用可见均值占位（总分仅作相对参考）")
+        print("[!] 隐藏 45 点 tbest 沿用可见 5 点实时 tbest 均值（平台不下发隐藏点 tbest）")
     print()
     if args.msprof:
         print(f"{'bat':>3} {'id':>3} {'vis':>3} {'dtype':<8} {'status':<13} {'task(us)':>9} {'aiv(us)':>9} {'blk':>4}  detail")
@@ -330,8 +508,6 @@ def main():
     print("-" * 92)
 
     records = []
-    t_wall0 = time.perf_counter()
-
     n_batches = (len(all_cases) + BATCH_SIZE - 1) // BATCH_SIZE
     for b in range(n_batches):
         batch = all_cases[b * BATCH_SIZE:(b + 1) * BATCH_SIZE]
@@ -340,23 +516,51 @@ def main():
             if not batch:
                 continue
 
-        # 严格串行：每批独立子进程执行
         batch_out = run_batch(
             runner_bin, batch, args.cases, env,
             args.device, args.warmup, args.iters, args.rounds,
-            use_msprof=args.msprof, gap_us=args.gap_us,
+            use_msprof=args.msprof, gap_us=args.gap_us, timeout_s=args.batch_timeout,
         )
 
         batch_failed = False
         for c in batch:
             cid = c["case"]
+            tm = tc_meta_by_idx[cid]
             vis_tag = "VIS" if c["visible"] else "HID"
+            base_fields = {
+                "testcase_id": tm["testcase_id"],
+                "type": tm["type"],
+                "best_time": tb[cid],
+                "case": cid,
+                "platform_id": tm["ID"],
+                "batch": b,
+                "visible": c["visible"],
+                "dtype": c["dtype"],
+                "x_shape": c["x_shape"],
+                "y_shape": c["y_shape"],
+                "perm": c["perm"],
+                "shape": c["shape"],
+                "transpose_first": c["transpose_first"],
+                "elements": c["elements"],
+            }
             if args.fail_fast_batch and batch_failed:
                 rec = {
-                    "batch": b, "case": cid, "visible": c["visible"], "dtype": c["dtype"],
-                    "status": "Skipped", "time_us": None, "dev_us": None, "mean_dev_us": None,
-                    "single_dev_us": None, "tiling_us": None, "precision_ratio": None,
-                    "max_abs_diff": None, "detail": "skipped after earlier batch failure",
+                    **base_fields,
+                    "time": None,
+                    "precision_ratio": 0,
+                    "testcase_status": "Skipped",
+                    "score": 0,
+                    "msg": "",
+                    "msprof_us": None,
+                    "aiv_us": None,
+                    "block_num": None,
+                    "dev_us": None,
+                    "mean_dev_us": None,
+                    "single_dev_us": None,
+                    "tiling_us": None,
+                    "workspace_bytes": None,
+                    "max_abs_diff": None,
+                    "detail": "skipped after earlier batch failure",
                 }
                 records.append(rec)
                 print(f"{b:>3} {cid:>3} {vis_tag:>3} {c['dtype']:<8} {'Skipped':<13} {'-':>9} {'-':>9} {'-':>9}  batch fail-fast")
@@ -365,31 +569,47 @@ def main():
             res = batch_out.get(cid)
             if not res or not res.get("ok"):
                 err = res.get("error", "no runner output") if res else "missing runner result"
+                st = "Time Limit Exceeded" if (res and res.get("tle")) else "Runtime Error"
                 batch_failed = True
                 rec = {
-                    "batch": b, "case": cid, "visible": c["visible"], "dtype": c["dtype"],
-                    "status": "Runtime Error", "time_us": None, "dev_us": None, "mean_dev_us": None,
-                    "single_dev_us": None, "tiling_us": None, "precision_ratio": 0.0,
-                    "max_abs_diff": None, "detail": err[:160],
+                    **base_fields,
+                    "time": None,
+                    "precision_ratio": 0,
+                    "testcase_status": st,
+                    "score": 0,
+                    "msg": err,
+                    "msprof_us": None,
+                    "aiv_us": None,
+                    "block_num": None,
+                    "dev_us": None,
+                    "mean_dev_us": None,
+                    "single_dev_us": None,
+                    "tiling_us": None,
+                    "workspace_bytes": None,
+                    "max_abs_diff": None,
+                    "detail": err[:160],
                 }
                 records.append(rec)
-                print(f"{b:>3} {cid:>3} {vis_tag:>3} {c['dtype']:<8} {'Runtime Error':<13} {'-':>9} {'-':>9} {'-':>9}  {err[:50]}")
+                print(f"{b:>3} {cid:>3} {vis_tag:>3} {c['dtype']:<8} {st:<13} {'-':>9} {'-':>9} {'-':>9}  {err[:50]}")
                 continue
 
             cdir = os.path.join(args.cases, str(cid))
             st, ratio, max_diff, detail = verify_case_output(cdir, c)
             if st != "Pass":
                 batch_failed = True
-            t_metric = res.get(metric)
-            if t_metric is None:
-                t_metric = res.get("dev_us")
+            raw_t = res.get(metric)
+            if raw_t is None:
+                raw_t = res.get("dev_us")
+            cal_t = round(raw_t + args.plat_offset, 6) if raw_t is not None else None
+            case_s100 = round(score_case_100(cal_t, tb[cid]), 4) if st == "Pass" else 0
             rec = {
-                "batch": b, "case": cid, "visible": c["visible"], "dtype": c["dtype"],
-                "x_shape": c["x_shape"], "y_shape": c["y_shape"],
-                "perm": c["perm"], "shape": c["shape"], "transpose_first": c["transpose_first"],
-                "elements": c["elements"],
-                "status": st,
-                "time_us": t_metric,
+                **base_fields,
+                "time": cal_t,
+                "precision_ratio": ratio,
+                "testcase_status": st,
+                "score": case_s100,
+                "msg": "" if st == "Pass" else detail,
+                "raw_time_us": raw_t,
                 "msprof_us": res.get("msprof_us"),
                 "aiv_us": res.get("aiv_us"),
                 "block_num": res.get("block_num"),
@@ -398,7 +618,6 @@ def main():
                 "single_dev_us": res.get("single_dev_us"),
                 "tiling_us": res.get("tiling_us"),
                 "workspace_bytes": res.get("workspace_bytes", 0),
-                "precision_ratio": ratio,
                 "max_abs_diff": max_diff,
                 "detail": detail,
             }
@@ -414,58 +633,44 @@ def main():
                       f"{res['dev_us']:>9.3f} {res['single_dev_us']:>9.3f} {res['tiling_us']:>9.3f}  {detail}")
 
     wall_s = time.perf_counter() - t_wall0
-    passed = [r for r in records if r["status"] == "Pass"]
+    overall_status = determine_overall_status(records)
+    passed = [r for r in records if r["testcase_status"] == "Pass"]
     vis_recs = [r for r in records if r["visible"]]
     hid_recs = [r for r in records if not r["visible"]]
 
-    vis_score = sum(
-        score_point(r["time_us"] + args.plat_offset, tb[r["case"]])
-        for r in vis_recs if r["status"] == "Pass" and r["time_us"] is not None
-    )
-    hid_score = sum(
-        score_point(r["time_us"] + args.plat_offset, tb[r["case"]])
-        for r in hid_recs if r["status"] == "Pass" and r["time_us"] is not None
-    )
+    vis_score = sum(r["score"] / 50.0 for r in vis_recs if r["testcase_status"] == "Pass")
+    hid_score = sum(r["score"] / 50.0 for r in hid_recs if r["testcase_status"] == "Pass")
     total_score = vis_score + hid_score
 
-    vis_times = [r["time_us"] for r in vis_recs if r["time_us"] is not None]
-    all_times = [r["time_us"] for r in records if r["time_us"] is not None]
-    sum_all_us = sum(all_times)
-    geomean_us = float(np.exp(np.mean(np.log([max(t, 1e-6) for t in all_times])))) if all_times else 0.0
+    vis_times = [r["time"] for r in vis_recs if r["time"] is not None]
+    raw_times = [r["raw_time_us"] for r in records if r.get("raw_time_us") is not None]
+    sum_all_us = sum(raw_times)
+    geomean_us = float(np.exp(np.mean(np.log([max(t, 1e-6) for t in raw_times])))) if raw_times else 0.0
 
     print("-" * 92)
-    print(f"Pass: {len(passed)}/{len(records)}  "
-          f"(Visible {sum(1 for r in vis_recs if r['status']=='Pass')}/{len(vis_recs)}, "
-          f"Hidden {sum(1 for r in hid_recs if r['status']=='Pass')}/{len(hid_recs)})")
+    print(f"Status: {overall_status}   Pass: {len(passed)}/{len(records)}  "
+          f"(Visible {sum(1 for r in vis_recs if r['testcase_status']=='Pass')}/{len(vis_recs)}, "
+          f"Hidden {sum(1 for r in hid_recs if r['testcase_status']=='Pass')}/{len(hid_recs)})")
     if vis_times:
-        print("Visible 0..4 dev(us):", " / ".join(f"{t:.3f}" for t in vis_times))
-        print("Platform tbest(us)  :", " / ".join(f"{t:.3f}" for t in VISIBLE_TBEST))
-    print(f"Visible score: {vis_score:.2f}/10.00 (avg {vis_score*10:.2f}/100)   Est. total score: {total_score:.2f}/100.00  [formula: 100/(1+log_1.5(t/T)), plat_offset={args.plat_offset:+.2f}us]")
-    print(f"Sum(dev_us): {sum_all_us:.2f} us   GeoMean(dev_us): {geomean_us:.3f} us   Wall: {wall_s:.2f}s")
+        print("Visible 0..4 time(us):", " / ".join(f"{t:.3f}" for t in vis_times))
+        print("Platform tbest(us)   :", " / ".join(f"{t:.3f}" for t in visible_tbest))
+    print(f"Visible score: {vis_score:.2f}/10.00 (avg {vis_score*10:.2f}/100)   "
+          f"Total score: {round(total_score, 2) if overall_status=='Pass' else 0:.2f}/100.00  "
+          f"[100/(1+log_1.5(t/T)), offset={args.plat_offset:+.2f}us]")
+    print(f"Sum(raw_us): {sum_all_us:.2f} us   GeoMean(raw_us): {geomean_us:.3f} us   Wall: {wall_s:.2f}s")
 
     if args.out_json:
         os.makedirs(os.path.dirname(os.path.abspath(args.out_json)), exist_ok=True)
-        summary = {
-            "pass_count": len(passed),
-            "total_count": len(records),
-            "visible_score": round(vis_score, 4),
-            "estimated_total_score": round(total_score, 4),
-            "sum_dev_us": round(sum_all_us, 4),
-            "geomean_dev_us": round(geomean_us, 4),
-            "wall_seconds": round(wall_s, 3),
-            "timing_metric": metric,
-            "msprof_mode": args.msprof,
-            "tbest_source": tbest_source,
-            "warmup": args.warmup,
-            "iters": args.iters,
-            "rounds": args.rounds,
-            "cases": records,
-        }
+        payload = build_platform_response(
+            pmeta, records, overall_status, total_score, vis_score, hid_score,
+            sum_all_us, geomean_us, wall_s, args, metric, tbest_source,
+            compile_log="", mask_hidden=args.mask_hidden,
+        )
         with open(args.out_json, "w", encoding="utf-8") as f:
-            json.dump(summary, f, ensure_ascii=False, indent=2)
-        print(f"[REPORT] 已写入 {args.out_json}")
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        print(f"[REPORT] 平台超集 JSON 报告已写入 {args.out_json}")
 
-    return 0 if len(passed) == len(records) else 1
+    return 0 if overall_status == "Pass" else 1
 
 
 if __name__ == "__main__":
