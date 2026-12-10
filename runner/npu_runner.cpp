@@ -1,5 +1,6 @@
 #include <acl/acl.h>
 #include <aclnn/aclnn_base.h>
+#include <aclnnop/aclnn_add.h>
 #include "aclnn_confusion_transpose_d.h"
 
 #include <algorithm>
@@ -205,8 +206,64 @@ struct WorkspacePool {
     }
 };
 
+// Real AIV Read+Write L2 Cache Flusher (3 tensors of flush_mb/3 MiB via aclnnAdd).
+// Exceeding Ascend 910B4's 168 MiB L2 evicts cached input/output/kernel lines cleanly.
+struct L2Flusher {
+    int total_mb = 0;
+    void* fa = nullptr;
+    void* fb = nullptr;
+    void* fc = nullptr;
+    aclTensor* ta = nullptr;
+    aclTensor* tb = nullptr;
+    aclTensor* tc = nullptr;
+    aclScalar* alpha = nullptr;
+    WorkspacePool ws_pool;
+
+    explicit L2Flusher(int mb) : total_mb(mb) {
+        if (total_mb <= 0) return;
+        int64_t per_tensor_bytes = (static_cast<int64_t>(total_mb) * 1024LL * 1024LL) / 3;
+        int64_t n = std::max<int64_t>(1024, (per_tensor_bytes / 4) & ~63LL);
+        size_t bytes = static_cast<size_t>(n) * 4;
+        check_acl(aclrtMalloc(&fa, bytes, ACL_MEM_MALLOC_HUGE_FIRST), "L2Flusher malloc a");
+        check_acl(aclrtMalloc(&fb, bytes, ACL_MEM_MALLOC_HUGE_FIRST), "L2Flusher malloc b");
+        check_acl(aclrtMalloc(&fc, bytes, ACL_MEM_MALLOC_HUGE_FIRST), "L2Flusher malloc c");
+        check_acl(aclrtMemset(fa, bytes, 0, bytes), "L2Flusher memset a");
+        check_acl(aclrtMemset(fb, bytes, 0, bytes), "L2Flusher memset b");
+        int64_t shp[1] = {n};
+        int64_t str[1] = {1};
+        ta = aclCreateTensor(shp, 1, ACL_FLOAT, str, 0, ACL_FORMAT_ND, shp, 1, fa);
+        tb = aclCreateTensor(shp, 1, ACL_FLOAT, str, 0, ACL_FORMAT_ND, shp, 1, fb);
+        tc = aclCreateTensor(shp, 1, ACL_FLOAT, str, 0, ACL_FORMAT_ND, shp, 1, fc);
+        float one = 1.0f;
+        alpha = aclCreateScalar(&one, ACL_FLOAT);
+        if (!ta || !tb || !tc || !alpha) {
+            throw std::runtime_error("L2Flusher tensor/scalar init failed");
+        }
+    }
+
+    void flush(aclrtStream stream) {
+        if (total_mb <= 0) return;
+        uint64_t ws = 0;
+        aclOpExecutor* ex = nullptr;
+        check_acl(aclnnAddGetWorkspaceSize(ta, tb, alpha, tc, &ws, &ex), "L2Flusher aclnnAddGetWorkspaceSize");
+        ws_pool.ensure(ws);
+        check_acl(aclnnAdd(ws_pool.ptr, ws, ex, stream), "L2Flusher aclnnAdd");
+        check_acl(aclrtSynchronizeStream(stream), "L2Flusher sync");
+    }
+
+    ~L2Flusher() {
+        if (alpha) aclDestroyScalar(alpha);
+        if (ta) aclDestroyTensor(ta);
+        if (tb) aclDestroyTensor(tb);
+        if (tc) aclDestroyTensor(tc);
+        if (fa) aclrtFree(fa);
+        if (fb) aclrtFree(fb);
+        if (fc) aclrtFree(fc);
+    }
+};
+
 void run_one_case(const CaseSpec& c, aclrtStream stream, aclrtEvent ev_start, aclrtEvent ev_end,
-                  int warmup, int iters, int rounds, bool msprof_mode, int gap_us) {
+                  int warmup, int iters, int rounds, bool msprof_mode, int gap_us, L2Flusher& flusher) {
     aclDataType dt = parse_dtype(c.dtype);
     std::vector<char> host_x = read_bin(c.case_dir + "/input/x.bin", c.x_bytes);
 
@@ -230,43 +287,28 @@ void run_one_case(const CaseSpec& c, aclrtStream stream, aclrtEvent ev_start, ac
     IntArrayGuard attr_shape(eff_shape);
     WorkspacePool ws_pool;
 
-    // 1. Correctness pass
     uint64_t ws_size = 0;
-    aclOpExecutor* executor = nullptr;
-    check_acl(aclnnConfusionTransposeDGetWorkspaceSize(
-                  tx.tensor, attr_perm.arr, attr_shape.arr, c.transpose_first,
-                  ty.tensor, &ws_size, &executor),
-              "GetWorkspaceSize(correctness)");
-    ws_pool.ensure(ws_size);
-    check_acl(aclnnConfusionTransposeD(ws_pool.ptr, ws_size, executor, stream),
-              "aclnnConfusionTransposeD(correctness)");
-    check_acl(aclrtSynchronizeStream(stream), "aclrtSynchronizeStream(correctness)");
-
-    std::vector<char> host_y(c.y_bytes);
-    if (c.y_bytes > 0) {
-        check_acl(aclrtMemcpy(host_y.data(), c.y_bytes, ty.dev, c.y_bytes, ACL_MEMCPY_DEVICE_TO_HOST),
-                  "aclrtMemcpy D2H");
-    }
-    write_bin(c.case_dir + "/output/y.bin", host_y);
-
-    // 2. Warmup + timing
     double best_dev_us = 0.0;
     double mean_dev_us = 0.0;
     double mean_tiling_us = 0.0;
     double single_dev_us = 0.0;
-    int launched_tasks = 1;  // correctness pass already launched 1 kernel task
+    int launched_tasks = 0;
 
     if (msprof_mode) {
-        // Exact cannjudge-style synced launches for msprof op_summary_*.csv parsing:
-        // total tasks per case = 1 (correctness) + warmup + iters
+        // Cannjudge-aligned msprof timing: run warmup + iters synced launches (no extra separate
+        // correctness launch so launch count matches exact `warmup + iters`, e.g. 0 + 6 = 6),
+        // optionally flushing L2 via AIV aclnnAdd before every launch, then D2H verify output.
+        int eff_iters = std::max(1, iters);
         for (int w = 0; w < warmup; ++w) {
             if (gap_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(gap_us));
+            flusher.flush(stream);
             uint64_t ws = 0;
             aclOpExecutor* ex = nullptr;
             check_acl(aclnnConfusionTransposeDGetWorkspaceSize(
                           tx.tensor, attr_perm.arr, attr_shape.arr, c.transpose_first,
                           ty.tensor, &ws, &ex),
                       "GetWorkspaceSize(msprof_warmup)");
+            ws_size = ws;
             ws_pool.ensure(ws);
             check_acl(aclnnConfusionTransposeD(ws_pool.ptr, ws, ex, stream),
                       "aclnnConfusionTransposeD(msprof_warmup)");
@@ -275,8 +317,9 @@ void run_one_case(const CaseSpec& c, aclrtStream stream, aclrtEvent ev_start, ac
         }
         double sum_tiling = 0.0;
         double sum_ev = 0.0;
-        for (int i = 0; i < iters; ++i) {
+        for (int i = 0; i < eff_iters; ++i) {
             if (gap_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(gap_us));
+            flusher.flush(stream);
             uint64_t ws = 0;
             aclOpExecutor* ex = nullptr;
             auto t0 = std::chrono::steady_clock::now();
@@ -286,6 +329,7 @@ void run_one_case(const CaseSpec& c, aclrtStream stream, aclrtEvent ev_start, ac
                       "GetWorkspaceSize(msprof_iter)");
             auto t1 = std::chrono::steady_clock::now();
             sum_tiling += std::chrono::duration<double, std::micro>(t1 - t0).count();
+            ws_size = ws;
             ws_pool.ensure(ws);
             check_acl(aclrtRecordEvent(ev_start, stream), "aclrtRecordEvent(msprof_start)");
             check_acl(aclnnConfusionTransposeD(ws_pool.ptr, ws, ex, stream),
@@ -297,13 +341,38 @@ void run_one_case(const CaseSpec& c, aclrtStream stream, aclrtEvent ev_start, ac
             sum_ev += static_cast<double>(ms) * 1000.0;
             launched_tasks++;
         }
-        if (iters > 0) {
-            single_dev_us = sum_ev / iters;
-            best_dev_us = single_dev_us;
-            mean_dev_us = single_dev_us;
-            mean_tiling_us = sum_tiling / iters;
+        single_dev_us = sum_ev / eff_iters;
+        best_dev_us = single_dev_us;
+        mean_dev_us = single_dev_us;
+        mean_tiling_us = sum_tiling / eff_iters;
+
+        std::vector<char> host_y(c.y_bytes);
+        if (c.y_bytes > 0) {
+            check_acl(aclrtMemcpy(host_y.data(), c.y_bytes, ty.dev, c.y_bytes, ACL_MEMCPY_DEVICE_TO_HOST),
+                      "aclrtMemcpy D2H");
         }
+        write_bin(c.case_dir + "/output/y.bin", host_y);
     } else {
+        // 1. Correctness pass
+        aclOpExecutor* executor = nullptr;
+        check_acl(aclnnConfusionTransposeDGetWorkspaceSize(
+                      tx.tensor, attr_perm.arr, attr_shape.arr, c.transpose_first,
+                      ty.tensor, &ws_size, &executor),
+                  "GetWorkspaceSize(correctness)");
+        ws_pool.ensure(ws_size);
+        check_acl(aclnnConfusionTransposeD(ws_pool.ptr, ws_size, executor, stream),
+                  "aclnnConfusionTransposeD(correctness)");
+        check_acl(aclrtSynchronizeStream(stream), "aclrtSynchronizeStream(correctness)");
+        launched_tasks++;
+
+        std::vector<char> host_y(c.y_bytes);
+        if (c.y_bytes > 0) {
+            check_acl(aclrtMemcpy(host_y.data(), c.y_bytes, ty.dev, c.y_bytes, ACL_MEMCPY_DEVICE_TO_HOST),
+                      "aclrtMemcpy D2H");
+        }
+        write_bin(c.case_dir + "/output/y.bin", host_y);
+
+        // 2. Warmup + timing
         for (int w = 0; w < warmup; ++w) {
             if (gap_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(gap_us));
             uint64_t ws = 0;
@@ -402,7 +471,7 @@ void run_one_case(const CaseSpec& c, aclrtStream stream, aclrtEvent ev_start, ac
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::cerr << "Usage: npu_runner <manifest.tsv> [device_id=0] [warmup=20] [iters=100] [rounds=3] [mode=event|msprof] [cases_csv] [gap_us=0]\n";
+        std::cerr << "Usage: npu_runner <manifest.tsv> [device_id=0] [warmup=20] [iters=100] [rounds=3] [mode=event|msprof] [cases_csv] [gap_us=0] [l2_flush_mb=0]\n";
         return 1;
     }
     std::string manifest_path = argv[1];
@@ -412,6 +481,7 @@ int main(int argc, char** argv) {
     int rounds = argc > 5 ? std::stoi(argv[5]) : 3;
     bool msprof_mode = (argc > 6 && std::string(argv[6]) == "msprof");
     int gap_us = argc > 8 ? std::stoi(argv[8]) : 0;
+    int l2_flush_mb = argc > 9 ? std::stoi(argv[9]) : 0;
 
     bool acl_inited = false;
     bool dev_set = false;
@@ -430,17 +500,20 @@ int main(int argc, char** argv) {
         check_acl(aclrtCreateEvent(&ev_end), "aclrtCreateEvent(end)");
 
         int failures = 0;
-        for (const auto& c : specs) {
-            try {
-                run_one_case(c, stream, ev_start, ev_end, warmup, iters, rounds, msprof_mode, gap_us);
-            } catch (const std::exception& e) {
-                failures++;
-                std::cout << "CASE_RESULT "
-                          << "{\"case\":" << c.case_id
-                          << ",\"ok\":false"
-                          << ",\"error\":\"" << json_escape(e.what()) << "\"}" << std::endl;
-                // Re-sync stream in case of partial error
-                aclrtSynchronizeStream(stream);
+        {
+            L2Flusher flusher(l2_flush_mb);
+            for (const auto& c : specs) {
+                try {
+                    run_one_case(c, stream, ev_start, ev_end, warmup, iters, rounds, msprof_mode, gap_us, flusher);
+                } catch (const std::exception& e) {
+                    failures++;
+                    std::cout << "CASE_RESULT "
+                              << "{\"case\":" << c.case_id
+                              << ",\"ok\":false"
+                              << ",\"error\":\"" << json_escape(e.what()) << "\"}" << std::endl;
+                    // Re-sync stream in case of partial error
+                    aclrtSynchronizeStream(stream);
+                }
             }
         }
 

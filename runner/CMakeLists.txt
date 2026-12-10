@@ -23,5 +23,6 @@ target_link_libraries(npu_runner PRIVATE
     "${OP_LIBRARY}"
     "$ENV{ASCEND_HOME_PATH}/lib64/libascendcl.so"
     "$ENV{ASCEND_HOME_PATH}/lib64/libnnopbase.so"
+    "$ENV{ASCEND_HOME_PATH}/lib64/libopapi.so"
 )
 target_compile_options(npu_runner PRIVATE -O2)

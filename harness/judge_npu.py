@@ -217,7 +217,8 @@ def parse_msprof_summary(prof_dir, batch_cases, parsed, msprof_iters):
                 dur = float(row["Task Duration(us)"])
                 aiv = float(row.get("aiv_time(us)") or 0.0)
                 blk = int(float(row.get("Block Num") or 0))
-                rows.append((dur, aiv, blk))
+                icm = float(row.get("aiv_icache_miss_rate") or 0.0)
+                rows.append((dur, aiv, blk, icm))
     cursor = 0
     for c in batch_cases:
         res = parsed.get(c["case"])
@@ -230,11 +231,13 @@ def parse_msprof_summary(prof_dir, batch_cases, parsed, msprof_iters):
             res["msprof_us"] = sum(x[0] for x in measured) / len(measured)
             res["aiv_us"] = sum(x[1] for x in measured) / len(measured)
             res["block_num"] = measured[-1][2]
+            res["icache_miss_rate"] = round(sum(x[3] for x in measured) / len(measured), 4)
+            res["iter_durations_us"] = [x[0] for x in measured]
         cursor += n_tasks
 
 
 def run_batch(runner_bin, batch_cases, cases_dir, env, device_id, warmup, iters, rounds,
-              use_msprof=False, gap_us=0, timeout_s=120):
+              use_msprof=False, gap_us=0, l2_flush_mb=0, timeout_s=120):
     for c in batch_cases:
         os.makedirs(os.path.join(cases_dir, str(c["case"]), "output"), exist_ok=True)
         out_file = os.path.join(cases_dir, str(c["case"]), "output", "y.bin")
@@ -264,12 +267,12 @@ def run_batch(runner_bin, batch_cases, cases_dir, env, device_id, warmup, iters,
     cases_csv = ",".join(str(c["case"]) for c in batch_cases)
     try:
         if use_msprof:
-            app_cmd = f"{runner_bin} {manifest_path} {device_id} {warmup} {iters} 1 msprof {cases_csv} {gap_us}"
+            app_cmd = f"{runner_bin} {manifest_path} {device_id} {warmup} {iters} 1 msprof {cases_csv} {gap_us} {l2_flush_mb}"
             cmd = ["msprof", f"--output={prof_dir}", f"--application={app_cmd}"]
         else:
             cmd = [
                 runner_bin, manifest_path,
-                str(device_id), str(warmup), str(iters), str(rounds), "event", cases_csv, str(gap_us),
+                str(device_id), str(warmup), str(iters), str(rounds), "event", cases_csv, str(gap_us), str(l2_flush_mb),
             ]
         try:
             proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout_s)
@@ -369,6 +372,7 @@ def build_platform_response(pmeta, records, overall_status, total_score, vis_sco
         "wall_seconds": round(wall_s, 3),
         "timing_metric": metric,
         "msprof_mode": args.msprof,
+        "l2_flush_mb": args.l2_flush_mb,
         "plat_offset": args.plat_offset,
         "tbest_source": tbest_source,
         "scoring_formula": "100 / (1 + max(0, log_1.5(t / T)))",
@@ -407,6 +411,8 @@ def main():
                     help="启用 CANN msprof 硬件采样（直接采集 AI Core Task Duration(us)，最贴近 cannjudge 平台）")
     ap.add_argument("--gap-us", type=int, default=0,
                     help="msprof 模式下每次启动间隔(µs)")
+    ap.add_argument("--l2-flush-mb", type=int, default=None,
+                    help="每次迭代前使用 AIV aclnnAdd 读写冲刷 L2 的总字节数(MiB，>168MiB；默认 --msprof 为 216，event 为 0)")
     ap.add_argument("--only", help="仅跑指定测点（逗号分隔），如 0,1,2,3,4")
     ap.add_argument("--tbest", help="50 个逗号分隔 tbest(µs) 或 JSON 文件路径")
     ap.add_argument("--fail-fast-batch", action="store_true",
@@ -414,7 +420,7 @@ def main():
     ap.add_argument("--timing-metric", choices=("auto", "msprof_us", "dev_us", "mean_dev_us", "single_dev_us"), default="auto",
                     help="用于计分的耗时指标（auto: --msprof 用 msprof_us，否则用 dev_us）")
     ap.add_argument("--plat-offset", type=float, default=None,
-                    help="平台固定开销补偿(µs)；默认 --msprof 为 +1.25µs，aclrtEvent 为 0.0µs")
+                    help="可选平台固定开销补偿(µs)；默认 0.0（严格输出本机真实硬件 msprof Task Duration，不加人为偏置）")
     ap.add_argument("--batch-timeout", type=int, default=120, help="单批超时秒数（触发 Time Limit Exceeded）")
     ap.add_argument("--mask-hidden", action="store_true",
                     help="可选：将 result[5..49] 遮蔽为平台 Hidden 视图（默认输出全部 50 点完整字段）")
@@ -426,11 +432,13 @@ def main():
     args = ap.parse_args()
 
     if args.warmup is None:
-        args.warmup = 2 if args.msprof else 20
+        args.warmup = 0 if args.msprof else 20
     if args.iters is None:
-        args.iters = 3 if args.msprof else 100
+        args.iters = 6 if args.msprof else 100
+    if args.l2_flush_mb is None:
+        args.l2_flush_mb = 216 if args.msprof else 0
     if args.plat_offset is None:
-        args.plat_offset = 1.25 if args.msprof else 0.0
+        args.plat_offset = 0.0
     metric = ("msprof_us" if args.msprof else "dev_us") if args.timing_metric == "auto" else args.timing_metric
 
     pmeta = json.load(open(PLATFORM_META, "r", encoding="utf-8"))
@@ -500,7 +508,7 @@ def main():
 
     mode_label = "msprof(TaskDuration)" if args.msprof else "aclrtEvent"
     print(f"[RUN] Mode={mode_label}  Device={args.device}  warmup={args.warmup}  iters={args.iters}  "
-          f"rounds={args.rounds}  metric={metric}  plat_offset={args.plat_offset:+.2f}us")
+          f"l2_flush={args.l2_flush_mb}MiB  rounds={args.rounds}  metric={metric}  plat_offset={args.plat_offset:+.2f}us")
     if tbest_source != "custom":
         print("[!] 隐藏 45 点 tbest 沿用可见 5 点实时 tbest 均值（平台不下发隐藏点 tbest）")
     print()
@@ -522,7 +530,8 @@ def main():
         batch_out = run_batch(
             runner_bin, batch, args.cases, env,
             args.device, args.warmup, args.iters, args.rounds,
-            use_msprof=args.msprof, gap_us=args.gap_us, timeout_s=args.batch_timeout,
+            use_msprof=args.msprof, gap_us=args.gap_us, l2_flush_mb=args.l2_flush_mb,
+            timeout_s=args.batch_timeout,
         )
 
         batch_failed = False
@@ -616,6 +625,8 @@ def main():
                 "msprof_us": res.get("msprof_us"),
                 "aiv_us": res.get("aiv_us"),
                 "block_num": res.get("block_num"),
+                "icache_miss_rate": res.get("icache_miss_rate"),
+                "iter_durations_us": res.get("iter_durations_us"),
                 "dev_us": res.get("dev_us"),
                 "mean_dev_us": res.get("mean_dev_us"),
                 "single_dev_us": res.get("single_dev_us"),
