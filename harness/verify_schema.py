@@ -55,6 +55,11 @@ def main():
         errs.append("group 对象不完全一致")
     if rep.get("status") not in VALID_STATUSES:
         errs.append(f"非法 status: {rep.get('status')}")
+    for fi, fobj in enumerate(rep.get("files", [])):
+        for fk in ("path", "key", "label", "content", "editable"):
+            if fk not in fobj:
+                errs.append(f"files[{fi}] 缺少字段: {fk}")
+                break
 
     res = rep.get("result", [])
     if len(res) != 50:

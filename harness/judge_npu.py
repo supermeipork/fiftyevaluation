@@ -97,6 +97,7 @@ def collect_code_files(code_dir, include_content=True):
             "key": rel,
             "label": rel,
             "content": content,
+            "editable": True,
         })
     return out
 
@@ -319,7 +320,7 @@ def build_platform_response(pmeta, records, overall_status, total_score, vis_sco
                 "testcase_status": "Hidden",
                 "time": None,
                 "precision_ratio": None,
-                "score": 0,
+                "score": None,
                 "type": r["type"],
                 "best_time": None,
                 "msg": "",
@@ -562,6 +563,7 @@ def main():
                     "precision_ratio": 0,
                     "testcase_status": "Skipped",
                     "score": 0,
+                    "case_score": 0,
                     "msg": "",
                     "msprof_us": None,
                     "aiv_us": None,
@@ -589,6 +591,7 @@ def main():
                     "precision_ratio": 0,
                     "testcase_status": st,
                     "score": 0,
+                    "case_score": 0,
                     "msg": err,
                     "msprof_us": None,
                     "aiv_us": None,
@@ -619,7 +622,8 @@ def main():
                 "time": cal_t,
                 "precision_ratio": ratio,
                 "testcase_status": st,
-                "score": case_s100,
+                "score": 0,
+                "case_score": case_s100,
                 "msg": "" if st == "Pass" else detail,
                 "raw_time_us": raw_t,
                 "msprof_us": res.get("msprof_us"),
@@ -652,8 +656,8 @@ def main():
     vis_recs = [r for r in records if r["visible"]]
     hid_recs = [r for r in records if not r["visible"]]
 
-    vis_score = sum(r["score"] / 50.0 for r in vis_recs if r["testcase_status"] == "Pass")
-    hid_score = sum(r["score"] / 50.0 for r in hid_recs if r["testcase_status"] == "Pass")
+    vis_score = sum(r.get("case_score", 0) / 50.0 for r in vis_recs if r["testcase_status"] == "Pass")
+    hid_score = sum(r.get("case_score", 0) / 50.0 for r in hid_recs if r["testcase_status"] == "Pass")
     total_score = vis_score + hid_score
 
     vis_times = [r["time"] for r in vis_recs if r["time"] is not None]
