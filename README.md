@@ -86,4 +86,8 @@ python3 harness/judge_local.py --cases ./cases --impl reference_np
   - 默认模式（`aclrtEvent`）：`npu_runner` 在 `aclrtRecordEvent` 窗口外完成 host 侧 `aclnnConfusionTransposeDGetWorkspaceSize`（tiling），仅统计设备侧 100 次流水执行耗时（`dev_us`）及单次独立启动耗时（`single_dev_us`）、tiling 耗时（`tiling_us`），全 50 点约 50s，方差极低，适合快速迭代优化。
   - `--msprof` 模式：每批 5 点拉起 `msprof` 硬件采样，解析 `op_summary_*.csv` 中每个测点热身后的 `Task Duration(us)` 与 `aiv_time(us)`，与 cannjudge 平台硬件计时口径对齐。
   - Case 14（0-D 标量 `()`）：CANN `libnnopbase` 的 `NnopbaseAddIntArrayAttr` 对空 `aclIntArray` 返回 `561103`，因此 `npu_runner` 对全空 0-D 标量自动升维为等价的 1-D `{1}`（`perm={0}, shape={1}`，字节内容完全一致）。
-  - 由于隐藏 45 点的平台 `tbest` 不公开，总分仅用于同机 A/B 相对对比。
+- **计分公式与平台对齐实测**：
+  - 已更新为平台真实计分公式：`score = (1/50) × Σ_{i=0..49} 100 / (1 + max(0, log₁.₅(t_i / T_i)))`。
+  - 经 `persubmit`（451 次提交 + `D=0,4,7,10,20,31,100` 标定）与 `fjnu_pass50` 双独立实现在 910B4 真机交叉验证：
+    - 可见 5 点 `msprof` 耗时与平台实测高度线性相关（10 点 Pearson `r = 0.9655`，斜率 `1.043`），存在约 `+1.25 µs` 平台固定调度/冷 ICache 偏移；运行 `judge_npu.py --msprof --plat-offset 1.25` 时，可见 5 点得分与平台实测仅差 `0.19` 分（`74.32` vs `74.13`）。
+    - 由于隐藏 45 点的平台 `tbest` 不公开，总分仍用于同机 A/B 相对对比。

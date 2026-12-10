@@ -19,7 +19,7 @@
   # 3) 指定 tbest（每点一个，逗号分隔），不指定则用可见点实测值
   python3 judge_local.py --cases ./cases --tbest 3.583,3.377,3.397,3.467,3.393
 """
-import argparse, importlib, json, os, sys, time
+import argparse, importlib, json, math, os, sys, time
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -106,11 +106,12 @@ def run_case(case_dir, case, impl, repeat):
 
 
 def score_point(t_us, tbest_us):
-    """单点得分：min(1, tbest/time)^1.8，上限 1。"""
-    if not t_us or t_us <= 0:
+    """单点得分（归一化到 [0, 1]）：1 / (1 + max(0, log_{1.5}(t / T)))，对应平台 100 / (1 + log_{1.5}(t / T))。"""
+    if not t_us or t_us <= 0 or not tbest_us or tbest_us <= 0:
         return 0.0
-    r = min(1.0, tbest_us / t_us)
-    return r ** 1.8
+    if t_us <= tbest_us:
+        return 1.0
+    return 1.0 / (1.0 + math.log(t_us / tbest_us) / math.log(1.5))
 
 
 def main():

@@ -22,6 +22,7 @@ import argparse
 import csv
 import glob
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -63,9 +64,13 @@ def fmt_shape(arr):
 
 
 def score_point(t_us, tbest_us):
-    if not t_us or t_us <= 0:
+    """单点满分 100 的平台真实计分公式：100 / (1 + max(0, log_{1.5}(t / T)))，返回折算到 2 分制的单点贡献 [0, 2]。"""
+    if not t_us or t_us <= 0 or not tbest_us or tbest_us <= 0:
         return 0.0
-    return min(1.0, tbest_us / t_us) ** 1.8
+    if t_us <= tbest_us:
+        return 2.0
+    s100 = 100.0 / (1.0 + math.log(t_us / tbest_us) / math.log(1.5))
+    return s100 / 50.0
 
 
 def build_env_for_opp(code_dir):
@@ -276,6 +281,8 @@ def main():
                     help="批内某点失败后后续点标为 Skipped（模拟平台截断行为）")
     ap.add_argument("--timing-metric", choices=("auto", "msprof_us", "dev_us", "mean_dev_us", "single_dev_us"), default="auto",
                     help="用于计分的耗时指标（auto: --msprof 用 msprof_us，否则用 dev_us）")
+    ap.add_argument("--plat-offset", type=float, default=0.0,
+                    help="可选平台固定开销补偿(µs)，实测 --msprof 模式下 +1.25µs 与 cannjudge 可见5点最贴近")
     ap.add_argument("--out-json", help="保存详细评测结果到 JSON")
     args = ap.parse_args()
 
@@ -412,13 +419,13 @@ def main():
     hid_recs = [r for r in records if not r["visible"]]
 
     vis_score = sum(
-        score_point(r["time_us"], tb[r["case"]])
-        for r in vis_recs if r["status"] == "Pass"
-    ) * 2.0
+        score_point(r["time_us"] + args.plat_offset, tb[r["case"]])
+        for r in vis_recs if r["status"] == "Pass" and r["time_us"] is not None
+    )
     hid_score = sum(
-        score_point(r["time_us"], tb[r["case"]])
-        for r in hid_recs if r["status"] == "Pass"
-    ) * 2.0
+        score_point(r["time_us"] + args.plat_offset, tb[r["case"]])
+        for r in hid_recs if r["status"] == "Pass" and r["time_us"] is not None
+    )
     total_score = vis_score + hid_score
 
     vis_times = [r["time_us"] for r in vis_recs if r["time_us"] is not None]
@@ -433,7 +440,7 @@ def main():
     if vis_times:
         print("Visible 0..4 dev(us):", " / ".join(f"{t:.3f}" for t in vis_times))
         print("Platform tbest(us)  :", " / ".join(f"{t:.3f}" for t in VISIBLE_TBEST))
-    print(f"Visible score: {vis_score:.2f}/10.00   Est. total score: {total_score:.2f}/100.00")
+    print(f"Visible score: {vis_score:.2f}/10.00 (avg {vis_score*10:.2f}/100)   Est. total score: {total_score:.2f}/100.00  [formula: 100/(1+log_1.5(t/T)), plat_offset={args.plat_offset:+.2f}us]")
     print(f"Sum(dev_us): {sum_all_us:.2f} us   GeoMean(dev_us): {geomean_us:.3f} us   Wall: {wall_s:.2f}s")
 
     if args.out_json:
