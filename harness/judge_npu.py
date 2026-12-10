@@ -139,6 +139,9 @@ def build_runner(code_dir, runner_dir, jobs):
         raise RuntimeError(f"找不到已构建算子包: {opp_root}（请加 --build 先编译）")
     bdir = os.path.join(runner_dir, "build")
     print(f"[BUILD] 编译 NPU runner -> {bdir} ...")
+    cache_file = os.path.join(bdir, "CMakeCache.txt")
+    if os.path.isfile(cache_file):
+        os.remove(cache_file)
     subprocess.run(
         ["cmake", "-S", runner_dir, "-B", bdir, f"-DOPP_ROOT={opp_root}"],
         check=True,
